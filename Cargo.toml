@@ -29,3 +29,8 @@ signal-hook = "0.3"
 
 [dev-dependencies]
 tempfile = "3"
+
+# Used only by the pinned upstream compatibility tests.
+[[example]]
+name = "upstream-probe"
+path = "tests/upstream/probe.rs"

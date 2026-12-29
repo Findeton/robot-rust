@@ -19,9 +19,12 @@ impl Glob {
     /// # Errors
     /// When the pattern is malformed, such as a character class with a reversed range.
     pub fn new(pattern: &str) -> Result<Self, String> {
-        let mut regex = String::from("^");
-        let normalized = normalize(pattern);
-        let mut chars = normalized.chars().peekable();
+        Self::exact(&normalize(pattern)).map(Self)
+    }
+
+    pub(crate) fn exact(pattern: &str) -> Result<Regex, String> {
+        let mut regex = String::from("(?s)^");
+        let mut chars = pattern.chars().peekable();
         while let Some(character) = chars.next() {
             match character {
                 '*' => regex.push_str(".*"),
@@ -45,9 +48,7 @@ impl Glob {
             }
         }
         regex.push('$');
-        Regex::new(&regex)
-            .map(Self)
-            .map_err(|_| format!("Invalid pattern '{pattern}'."))
+        Regex::new(&regex).map_err(|_| format!("Invalid pattern '{pattern}'."))
     }
 
     /// Whether `text` matches.
@@ -190,10 +191,13 @@ pub fn parse_time(text: &str) -> Result<Duration, String> {
             let value: f64 = part.trim().parse().map_err(|_| invalid())?;
             seconds = seconds * 60.0 + value;
         }
-        return Ok(Duration::from_secs_f64(seconds));
+        return Duration::try_from_secs_f64(seconds).map_err(|_| invalid());
     }
     if let Ok(seconds) = trimmed.parse::<f64>() {
-        return Ok(Duration::from_secs_f64(seconds.max(0.0)));
+        if !seconds.is_finite() {
+            return Err(invalid());
+        }
+        return Duration::try_from_secs_f64(seconds.max(0.0)).map_err(|_| invalid());
     }
     let lowered = trimmed.to_lowercase();
     let mut total = 0.0;
@@ -223,7 +227,7 @@ pub fn parse_time(text: &str) -> Result<Duration, String> {
         any = true;
     }
     if any {
-        Ok(Duration::from_secs_f64(total))
+        Duration::try_from_secs_f64(total).map_err(|_| invalid())
     } else {
         Err(invalid())
     }

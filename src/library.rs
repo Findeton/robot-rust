@@ -130,6 +130,8 @@ pub type KwFn = fn(&mut Ctx<'_>, &Args) -> KwResult;
 pub enum Implementation {
     /// Native Rust.
     Native(KwFn),
+    /// A Robot BuiltIn that controls which of its arguments get resolved.
+    Deferred,
     /// Known from the catalogued signature (`pending.json`), not ported.
     Pending,
 }
@@ -462,8 +464,12 @@ pub fn bind_with(
     Ok(bound)
 }
 
+/// Optional native argument for which an explicit None is a meaningful value.
+pub(crate) struct NotSet;
+
 fn default_value(default: &str) -> Value {
     match default {
+        "NOT_SET" => Value::Opaque(std::rc::Rc::new(NotSet)),
         "None" => Value::None,
         "True" => Value::Bool(true),
         "False" => Value::Bool(false),

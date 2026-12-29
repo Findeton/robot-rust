@@ -170,6 +170,8 @@ pub struct Branch {
     pub line: usize,
     /// `IF`, `ELSE IF` or `ELSE`.
     pub kind: BranchKind,
+    /// Header errors invalidate the whole IF, including unselected branches.
+    pub error: Option<String>,
     /// The condition; empty for `ELSE`.
     pub condition: Option<String>,
     /// The branch body.
@@ -187,9 +189,77 @@ pub enum BranchKind {
     Else,
 }
 
+/// Control statements whose options and body are part of the result model.
+#[derive(Clone, Debug)]
+pub struct Control {
+    pub line: usize,
+    pub kind: ControlKind,
+    pub body: Vec<Step>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ControlKind {
+    Var {
+        name: String,
+        values: Vec<String>,
+        scope: Option<String>,
+        separator: Option<String>,
+    },
+    While {
+        condition: Option<String>,
+        limit: Option<String>,
+        on_limit: Option<String>,
+        on_limit_message: Option<String>,
+    },
+    Group(Option<String>),
+    Break,
+    Continue,
+    Try(Vec<TryBranch>),
+}
+
+/// One arm of a TRY statement, including EXCEPT matching and assignment.
+#[derive(Clone, Debug)]
+pub struct TryBranch {
+    pub kind: &'static str,
+    pub patterns: Vec<String>,
+    pub pattern_type: Option<String>,
+    pub assign: Option<String>,
+    pub body: Vec<Step>,
+}
+
+/// Extract only trailing options. An option-like value in the middle is data.
+pub(crate) fn take_option(cells: &mut Vec<String>, keys: &[&str]) -> Option<(String, String)> {
+    let (key, value) = cells.last()?.split_once('=')?;
+    let key = key.to_ascii_lowercase();
+    if !keys.contains(&key.as_str()) {
+        return None;
+    }
+    let value = value.to_string();
+    cells.pop();
+    Some((key, value))
+}
+
+impl ForLoop {
+    /// Separate the values and mode-specific named options of a FOR header.
+    pub fn arguments(&self) -> (Vec<String>, std::collections::BTreeMap<String, String>) {
+        let keys: &[&str] = match self.flavor.as_str() {
+            "IN ENUMERATE" => &["start"],
+            "IN ZIP" => &["mode", "fill"],
+            _ => &[],
+        };
+        let mut values = self.values.clone();
+        let mut options = std::collections::BTreeMap::new();
+        while let Some((key, value)) = take_option(&mut values, keys) {
+            options.entry(key).or_insert(value);
+        }
+        (values, options)
+    }
+}
+
 /// A step in a test or keyword body.
 #[derive(Clone, Debug)]
 pub enum Step {
+    Control(Control),
     /// A keyword call.
     Call(Call),
     /// A templated data row: the arguments to the template keyword.
@@ -205,6 +275,8 @@ pub enum Step {
     If {
         /// Source line of the `IF`.
         line: usize,
+        /// Assignment before an inline IF.
+        assign: Vec<String>,
         /// The branches, in order.
         branches: Vec<Branch>,
     },
@@ -256,6 +328,8 @@ pub struct UserKeyword {
     pub line: usize,
     /// `[Arguments]`.
     pub arguments: Vec<String>,
+    /// Source line of the argument declaration, when present.
+    pub arguments_line: Option<usize>,
     /// `[Documentation]`.
     pub documentation: Option<String>,
     /// `[Tags]`.

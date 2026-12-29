@@ -117,6 +117,9 @@ fn find_variable(text: &str, from: usize) -> Option<Match> {
 fn find_item_end(text: &str, open: usize) -> Option<usize> {
     let mut depth = 0usize;
     for (offset, character) in text[open..].char_indices() {
+        if is_escaped(text, open + offset) {
+            continue;
+        }
         match character {
             '[' => depth += 1,
             ']' => {
@@ -155,7 +158,7 @@ pub fn unescape(text: &str) -> String {
                     _ => 8,
                 };
                 let digits: String = chars.clone().take(width).collect();
-                match (digits.len() == width)
+                match (digits.len() == width && digits.bytes().all(|b| b.is_ascii_hexdigit()))
                     .then(|| {
                         u32::from_str_radix(&digits, 16)
                             .ok()
@@ -182,6 +185,14 @@ pub fn unescape(text: &str) -> String {
 fn literal(name: &str) -> Option<Value> {
     let trimmed = name.trim();
     let normalized = normalize(trimmed);
+    if let Some((base, count)) = normalized.split_once('*') {
+        if matches!(base, "space" | "\\n") {
+            let count = count.parse::<usize>().ok().filter(|n| *n <= 1_000_000)?;
+            return Some(Value::Str(
+                if base == "space" { " " } else { "\n" }.repeat(count),
+            ));
+        }
+    }
     match normalized.as_str() {
         "true" => return Some(Value::Bool(true)),
         "false" => return Some(Value::Bool(false)),
@@ -195,7 +206,7 @@ fn literal(name: &str) -> Option<Value> {
         Some(rest) => (true, rest),
         None => (false, trimmed),
     };
-    let lower = digits.to_ascii_lowercase().replace('_', "");
+    let lower = digits.to_ascii_lowercase().replace(['_', ' '], "");
     let parsed = if let Some(hex) = lower.strip_prefix("0x") {
         i64::from_str_radix(hex, 16).ok()
     } else if let Some(octal) = lower.strip_prefix("0o") {
@@ -223,6 +234,10 @@ fn literal(name: &str) -> Option<Value> {
 impl Variables {
     /// Looks up a bare variable name in all visible scopes.
     pub fn get(&self, name: &str) -> Option<Value> {
+        self.scoped(name).or_else(|| literal(name))
+    }
+
+    fn scoped(&self, name: &str) -> Option<Value> {
         if let Some(value) = self.locals.last().and_then(|scope| scope.get(name)) {
             return Some(value.clone());
         }
@@ -232,10 +247,7 @@ impl Variables {
         if let Some(value) = self.suites.last().and_then(|scope| scope.get(name)) {
             return Some(value.clone());
         }
-        if let Some(value) = self.global.get(name) {
-            return Some(value.clone());
-        }
-        literal(name)
+        self.global.get(name).cloned()
     }
 
     /// Sets a variable in the innermost local scope.
@@ -247,6 +259,15 @@ impl Variables {
                 None => self.global.set(name, value),
             },
         }
+    }
+
+    pub(crate) fn remove_local(&mut self, name: &str) {
+        let local = self
+            .locals
+            .last_mut()
+            .or_else(|| self.suites.last_mut())
+            .unwrap_or(&mut self.global);
+        local.values.shift_remove(&normalize(name));
     }
 
     /// The value of a reference, with item access applied.
@@ -293,21 +314,24 @@ impl Variables {
             Kind::Dict => format!("&{{{name}}}"),
             Kind::Env => unreachable!("handled above"),
         };
-        let mut value = match self.get(&name) {
-            Some(value) => value,
-            None => {
-                // `@{EMPTY}` and `&{EMPTY}` are empty containers.
-                if normalize(&name) == "empty" {
-                    match found.kind {
-                        Kind::List => Value::List(Vec::new()),
-                        Kind::Dict => Value::Dict(IndexMap::new()),
-                        _ => Value::Str(String::new()),
-                    }
-                } else {
-                    return Err(format!("Variable '{decorated}' not found."));
+        // An explicit variable overrides the built-in EMPTY in all forms.
+        let mut value = self
+            .scoped(&name)
+            .or_else(|| {
+                // Dot access is restricted to native dictionary keys.
+                let (base, keys) = name.split_once('.')?;
+                let mut value = self.scoped(base)?;
+                for key in keys.split('.') {
+                    value = value.lookup(&Value::str(key))?.clone();
                 }
-            }
-        };
+                Some(value)
+            })
+            .or_else(|| match found.kind {
+                Kind::List if normalize(&name) == "empty" => Some(Value::List(Vec::new())),
+                Kind::Dict if normalize(&name) == "empty" => Some(Value::Dict(IndexMap::new())),
+                _ => literal(&name),
+            })
+            .ok_or_else(|| format!("Variable '{decorated}' not found."))?;
         for item in &found.items {
             let key = self.replace_scalar(item)?;
             value = item_of(&value, &key, &decorated)?;
@@ -324,12 +348,17 @@ impl Variables {
             if found.start == 0 && found.end == text.len() {
                 let value = self.resolve(&found)?;
                 return Ok(match (found.kind, value) {
-                    (Kind::List, value @ Value::List(_)) => value,
-                    (Kind::List, other) => {
+                    (Kind::List, value) => Value::List(value.into_sequence().map_err(|_| {
+                        format!(
+                            "Value of variable '@{{{}}}' is not list or list-like.",
+                            found.name
+                        )
+                    })?),
+                    (Kind::Dict, value @ (Value::Dict(_) | Value::TypedDict(_))) => value,
+                    (Kind::Dict, _) => {
                         return Err(format!(
-                            "Value of variable '@{{{}}}' is not list or list-like: {}",
-                            found.name,
-                            other.repr()
+                            "Value of variable '&{{{}}}' is not dictionary or dictionary-like.",
+                            found.name
                         ))
                     }
                     (_, value) => value,
@@ -344,12 +373,30 @@ impl Variables {
     /// # Errors
     /// When a variable is not found.
     pub fn replace_string(&self, text: &str) -> Result<String, String> {
+        self.interpolate(text, false)
+    }
+
+    /// Documentation and names preserve unresolvable references literally.
+    pub(crate) fn display_text(&self, text: &str) -> String {
+        self.interpolate(text, true).unwrap_or_else(|_| text.into())
+    }
+
+    fn interpolate(&self, text: &str, best_effort: bool) -> Result<String, String> {
         let mut out = String::new();
         let mut position = 0;
         while let Some(found) = find_variable(text, position) {
+            if !best_effort && text[found.end..].starts_with('[') {
+                return Err(format!(
+                    "Variable item '{}' was not closed properly.",
+                    &text[found.start..]
+                ));
+            }
             out.push_str(&unescape(&text[position..found.start]));
-            let value = self.resolve(&found)?;
-            out.push_str(&value.to_robot_string());
+            match self.resolve(&found) {
+                Ok(v) => out.push_str(&v.to_robot_string()),
+                Err(_) if best_effort => out.push_str(&text[found.start..found.end]),
+                Err(e) => return Err(e),
+            }
             position = found.end;
         }
         out.push_str(&unescape(&text[position..]));
@@ -367,32 +414,24 @@ impl Variables {
                 if found.start == 0 && found.end == cell.len() {
                     match found.kind {
                         Kind::List => {
-                            match self.resolve(&found)? {
-                                Value::List(items) => {
-                                    out.extend(items.into_iter().map(Arg::Positional))
-                                }
-                                other => {
-                                    return Err(format!(
-                                        "Value of variable '@{{{}}}' is not list or list-like: {}",
-                                        found.name,
-                                        other.repr()
-                                    ))
-                                }
-                            }
+                            let items = self.resolve(&found)?.into_sequence().map_err(|_| {
+                                format!(
+                                    "Value of variable '@{{{}}}' is not list or list-like.",
+                                    found.name
+                                )
+                            })?;
+                            out.extend(items.into_iter().map(Arg::Positional));
                             continue;
                         }
                         Kind::Dict => {
-                            match self.resolve(&found)? {
-                                Value::Dict(items) => {
-                                    out.extend(items.into_iter().map(|(key, value)| Arg::Named(key, value)));
-                                }
-                                other => {
-                                    return Err(format!(
-                                        "Value of variable '&{{{}}}' is not dictionary or dictionary-like: {}",
-                                        found.name,
-                                        other.repr()
-                                    ))
-                                }
+                            let entries = self.resolve(&found)?.into_entries().ok_or_else(|| format!(
+                                "Value of variable '&{{{}}}' is not dictionary or dictionary-like.", found.name
+                            ))?;
+                            for (key, value) in entries {
+                                let Value::Str(key) = key else {
+                                    return Err("Argument names must be strings.".into());
+                                };
+                                out.push(Arg::Named(key, value));
                             }
                             continue;
                         }
@@ -428,9 +467,63 @@ pub fn bare_name(decorated: &str) -> Option<(char, &str)> {
     .then_some((decoration, inner))
 }
 
+// Python-style half-open slices, including negative bounds and steps.
+fn slice(text: &str, len: usize) -> Result<Vec<usize>, String> {
+    let invalid = || format!("Invalid slice '{text}'.");
+    let parts = text
+        .split(':')
+        .map(|s| {
+            if s.trim().is_empty() {
+                Ok(None)
+            } else {
+                s.trim().parse::<i64>().map(Some).map_err(|_| invalid())
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let step = parts.get(2).copied().flatten().unwrap_or(1);
+    if step == 0 || !(2..=3).contains(&parts.len()) {
+        return Err(invalid());
+    }
+    let n = len as i64;
+    let (lo, hi) = if step > 0 { (0, n) } else { (-1, n - 1) };
+    let bound = |x: i64| if x < 0 { n + x } else { x }.clamp(lo, hi);
+    let mut i = parts[0]
+        .map(bound)
+        .unwrap_or(if step > 0 { lo } else { hi });
+    let end = parts[1]
+        .map(bound)
+        .unwrap_or(if step > 0 { hi } else { lo });
+    let mut indices = Vec::new();
+    while if step > 0 { i < end } else { i > end } {
+        indices.push(i as usize);
+        i = i.saturating_add(step);
+    }
+    Ok(indices)
+}
+
 fn item_of(value: &Value, key: &Value, decorated: &str) -> Result<Value, String> {
     match value {
-        Value::List(items) => {
+        Value::List(items) | Value::Tuple(items) if key.to_robot_string().contains(':') => {
+            let values = slice(&key.to_robot_string(), items.len())?
+                .into_iter()
+                .map(|i| items[i].clone())
+                .collect();
+            Ok(if matches!(value, Value::Tuple(_)) {
+                Value::Tuple(values)
+            } else {
+                Value::List(values)
+            })
+        }
+        Value::Str(text) if key.to_robot_string().contains(':') => {
+            let chars: Vec<_> = text.chars().collect();
+            Ok(Value::Str(
+                slice(&key.to_robot_string(), chars.len())?
+                    .into_iter()
+                    .map(|i| chars[i])
+                    .collect(),
+            ))
+        }
+        Value::List(items) | Value::Tuple(items) => {
             let text = key.to_robot_string();
             let index: i64 = text
                 .trim()
@@ -444,10 +537,12 @@ fn item_of(value: &Value, key: &Value, decorated: &str) -> Result<Value, String>
                 .cloned()
                 .ok_or_else(|| format!("List '{decorated}' has no item in index {index}."))
         }
-        Value::Dict(items) => {
+        Value::Dict(_) | Value::TypedDict(_) => {
+            key.check_key()
+                .map_err(|e| format!("Dictionary '{decorated}' used with invalid key: {e}"))?;
             let text = key.to_robot_string();
-            items
-                .get(&text)
+            value
+                .lookup(key)
                 .cloned()
                 .ok_or_else(|| format!("Dictionary '{decorated}' has no key '{text}'."))
         }
@@ -476,6 +571,22 @@ fn item_of(value: &Value, key: &Value, decorated: &str) -> Result<Value, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signs_are_not_hex_escape_digits() {
+        assert_eq!(unescape(r"\x+1 \u+123 \U+1234567"), "x+1 u+123 U+1234567");
+    }
+
+    #[test]
+    fn empty_uses_the_requested_container_unless_overridden() {
+        let mut vars = Variables::default();
+        assert!(vars
+            .replace_args(&["@{EMPTY}".into(), "&{empty}".into()])
+            .unwrap()
+            .is_empty());
+        vars.global.set("empty", Value::str("override"));
+        assert!(vars.replace_args(&["@{empty}".into()]).is_err());
+    }
 
     fn variables() -> Variables {
         let mut variables = Variables::default();

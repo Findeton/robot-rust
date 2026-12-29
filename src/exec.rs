@@ -3,6 +3,8 @@
 
 //! Runs a suite tree and records the results.
 
+mod control;
+pub(crate) mod deferred;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write as _;
@@ -83,6 +85,26 @@ pub(crate) struct Frame {
     file: PathBuf,
 }
 
+/// Validate the decoration of an assignment before changing its target.
+fn assignment_value(target: &str, value: Value) -> Result<Value, String> {
+    match (target.chars().next(), value) {
+        (Some('@'), Value::None) => Ok(Value::List(Vec::new())),
+        (Some('&'), Value::None) => Ok(Value::Dict(IndexMap::new())),
+        (Some('@'), v) => v.into_sequence().map(Value::List).map_err(|other| {
+            format!(
+                "Expected list-like value, got {}.",
+                crate::builtin::type_name(&other)
+            )
+        }),
+        (Some('&'), d @ (Value::Dict(_) | Value::TypedDict(_))) => Ok(d),
+        (Some('&'), other) => Err(format!(
+            "Expected dictionary-like value, got {}.",
+            crate::builtin::type_name(&other)
+        )),
+        (_, v) => Ok(v),
+    }
+}
+
 /// The keyword a name resolved to.
 #[derive(Clone)]
 enum Target {
@@ -131,6 +153,8 @@ enum CallArgs<'a> {
 
 /// Why a body stopped early.
 enum Stop {
+    Break,
+    Continue,
     Failed(Failure),
     Return(Value),
 }
@@ -179,6 +203,14 @@ pub struct Runner {
     depth: usize,
     /// Teardowns being run: inside one, failures do not stop the steps after them.
     teardown_depth: usize,
+    // A run-keyword variant may return from its caller or continue after failure.
+    pending_return: Option<Value>,
+    continue_failure: bool,
+    pub(crate) settings: crate::cli::Execution,
+    pub(crate) log_level: String,
+    child_vars: Vec<Scope>,
+    pass_message: Option<String>,
+    exit_on_failure_triggered: bool,
     listeners: Vec<Box<dyn RunListener>>,
     /// Requests a graceful stop: [`stop_requested`], or a test's own flag.
     stop: Arc<AtomicBool>,
@@ -336,6 +368,77 @@ impl Ctx<'_> {
         self.runner.log("DEBUG", text.into());
     }
 
+    pub(crate) fn set_log_level(&mut self, level: &str) -> KwResult {
+        let level = level.to_ascii_uppercase();
+        if !crate::cli::valid_level(&level) {
+            return Err(Failure::fail(format!("Invalid log level '{level}'.")));
+        }
+        self.runner.vars.global.set("LOG LEVEL", Value::str(&level));
+        Ok(Value::Str(std::mem::replace(
+            &mut self.runner.log_level,
+            level,
+        )))
+    }
+
+    pub(crate) fn log_at(&mut self, level: &'static str, text: String) {
+        self.runner.log(level, text);
+    }
+
+    pub(crate) fn change_tags(&mut self, tags: &[Value], remove: bool) -> Result<(), Failure> {
+        let Some(test) = self
+            .runner
+            .vars
+            .test
+            .as_mut()
+            .filter(|_| self.runner.test.is_some())
+        else {
+            return Err(Failure::fail(
+                "Tags can only be changed while a test is running.",
+            ));
+        };
+        let mut current = match test.get("TEST TAGS") {
+            Some(Value::List(tags)) => tags.iter().map(Value::to_robot_string).collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        for tag in tags {
+            let tag = tag.to_robot_string();
+            if remove {
+                let pattern = crate::select::Glob::new(&tag).map_err(Failure::fail)?;
+                current.retain(|s| !pattern.matches(s));
+            } else {
+                current.push(tag);
+            }
+        }
+        test.set(
+            "TEST TAGS",
+            Value::List(
+                normalize_tags(current)
+                    .into_iter()
+                    .map(Value::Str)
+                    .collect(),
+            ),
+        );
+        Ok(())
+    }
+
+    pub(crate) fn pass_execution(&mut self, message: String, tags: &[Value]) -> KwResult {
+        let message = message.trim();
+        if message.is_empty() {
+            return Err(Failure::fail("Message cannot be empty."));
+        }
+        for tag in tags {
+            let text = tag.to_robot_string();
+            if let Some(pattern) = text.strip_prefix('-') {
+                self.change_tags(&[Value::str(pattern)], true)?
+            } else {
+                self.change_tags(std::slice::from_ref(tag), false)?
+            }
+        }
+        self.info(format!("Execution passed with message:\n{message}"));
+        self.runner.pass_message = Some(message.to_string());
+        Ok(Value::None)
+    }
+
     /// Writes a line to the console, as `logger.console` does.
     pub fn console(&mut self, text: &str) {
         let _ = writeln!(std::io::stdout(), "{text}");
@@ -358,9 +461,6 @@ impl Ctx<'_> {
     /// Robot sets it in every scope from the running keyword up to the test, so a
     /// local of the same name takes the new value too.
     pub fn set_test_variable(&mut self, name: &str, value: Value) {
-        if self.runner.vars.test.is_none() {
-            return self.set_suite_variable(name, value);
-        }
         for scope in &mut self.runner.vars.locals {
             scope.set(name, value.clone());
         }
@@ -393,7 +493,7 @@ impl Ctx<'_> {
     /// # Errors
     /// When the expression is not supported or fails.
     pub fn evaluate(&self, expression: &str) -> KwResult {
-        expr::evaluate(expression, &self.runner.vars).map_err(Failure::fail)
+        expr::calculate(expression, &self.runner.vars).map_err(Failure::fail)
     }
 
     /// Runs another keyword by name with already-resolved arguments.
@@ -601,27 +701,72 @@ fn combine(failures: Vec<Failure>) -> Option<Failure> {
 }
 
 /// `[Arguments]` of a user keyword as an [`ArgSpec`] of bare names.
-fn user_spec(arguments: &[String]) -> (ArgSpec, Vec<String>) {
-    let mut entries = Vec::new();
+fn user_spec(arguments: &[String]) -> Result<(ArgSpec, Vec<String>), String> {
+    let mut spec = ArgSpec::default();
     let mut decorated = Vec::new();
-    for argument in arguments {
-        let (variable, default) = match argument.split_once('=') {
-            Some((variable, default)) => (variable.trim_end(), Some(default)),
-            None => (argument.as_str(), None),
-        };
-        let Some((decoration, name)) = bare_name(variable) else {
+    let mut errors = Vec::new();
+    let mut named_only = false;
+    let mut defaults = false;
+    for arg in arguments {
+        // The variable name itself can contain an equals sign.
+        let (variable, default) = crate::names::matching_brace(arg, 1)
+            .and_then(|end| {
+                arg[end + 1..]
+                    .strip_prefix('=')
+                    .map(|d| (&arg[..=end], Some(d.to_string())))
+            })
+            .unwrap_or((arg.as_str(), None));
+        let Some((kind, raw)) =
+            bare_name(variable).filter(|(kind, name)| *kind == '@' || !name.is_empty())
+        else {
+            errors.push(format!("Invalid argument syntax '{variable}'."));
             continue;
         };
-        decorated.push(variable.to_string());
-        entries.push(match (decoration, default) {
-            ('@', _) if name.is_empty() => "*".to_string(),
-            ('@', _) => format!("*{name}"),
-            ('&', _) => format!("**{name}"),
-            (_, Some(default)) => format!("{name}={default}"),
-            (_, None) => name.to_string(),
-        });
+        let (name, ty) = crate::convert::typed_name(raw);
+        if let Some(ty) = ty.filter(|t| t.contains('=')) {
+            errors.push(format!(
+                "Invalid argument '{variable}': Unrecognized type '{ty}'."
+            ));
+        }
+        if default.is_some() && kind != '$' {
+            let category = if kind == '@' { "list" } else { "dictionary" };
+            errors.push(format!("Only normal arguments accept default values, {category} arguments like '{variable}' do not."));
+        }
+        if spec.kwargs.is_some() {
+            errors.push("Only last argument can be kwargs.".to_string());
+            continue;
+        }
+        match kind {
+            '&' => spec.kwargs = Some(raw.to_string()),
+            '@' if named_only => errors.push("Cannot have multiple varargs.".to_string()),
+            '@' => {
+                named_only = true;
+                spec.varargs = (!name.is_empty()).then(|| raw.to_string());
+            }
+            _ => {
+                if !named_only && defaults && default.is_none() {
+                    errors.push("Non-default argument after default arguments.".to_string());
+                }
+                defaults |= default.is_some();
+                decorated.push(variable.to_string());
+                let target = if named_only {
+                    &mut spec.named_only
+                } else {
+                    &mut spec.positional
+                };
+                target.push((name.to_string(), default));
+            }
+        }
     }
-    (ArgSpec::parse(&entries), decorated)
+    if errors.is_empty() {
+        return Ok((spec, decorated));
+    }
+    let detail = if errors.len() == 1 {
+        errors.remove(0)
+    } else {
+        format!("Multiple errors:\n- {}", errors.join("\n- "))
+    };
+    Err(format!("Invalid argument specification: {detail}"))
 }
 
 impl Runner {
@@ -657,6 +802,9 @@ impl Runner {
             vars.global.set(name, Value::Str(value));
         }
         vars.global.set("OPTIONS", Value::Dict(IndexMap::new()));
+        for name in ["PREV TEST NAME", "PREV TEST STATUS", "PREV TEST MESSAGE"] {
+            vars.global.set(name, Value::str(""));
+        }
         for (name, value) in &options.variables {
             vars.global.set(name, Value::Str(value.clone()));
         }
@@ -674,6 +822,13 @@ impl Runner {
             fatal: None,
             depth: 0,
             teardown_depth: 0,
+            pending_return: None,
+            continue_failure: false,
+            settings: Default::default(),
+            log_level: "INFO".into(),
+            child_vars: Vec::new(),
+            pass_message: None,
+            exit_on_failure_triggered: false,
             listeners: Vec::new(),
             stop: stop_requested().clone(),
             pending_used: BTreeSet::new(),
@@ -691,9 +846,20 @@ impl Runner {
     }
 
     fn log(&mut self, level: &'static str, text: String) {
+        if !self.enabled(level) {
+            return;
+        }
         if let Some(body) = self.recording.last_mut() {
             body.push(Item::Message(now_message(level, text)));
         }
+    }
+
+    fn enabled(&self, level: &str) -> bool {
+        let levels = [
+            "TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FAIL", "SKIP", "NONE",
+        ];
+        let rank = |x: &str| levels.iter().position(|s| *s == x).unwrap_or(2);
+        rank(level) >= rank(&self.log_level)
     }
 
     fn error(&mut self, text: String) {
@@ -708,6 +874,20 @@ impl Runner {
         }
         let mut entries = Vec::new();
         for keyword in &file.keywords {
+            if keyword.name.is_empty() {
+                self.error(format!(
+                    "Error in file '{}' on line {}: Creating keyword '' failed: User keyword name cannot be empty.",
+                    file.path.display(), keyword.line
+                ));
+            }
+            if let Err(error) = user_spec(&keyword.arguments) {
+                self.error(format!(
+                    "Error in file '{}' on line {}: Creating keyword '{}' failed: {error}",
+                    file.path.display(),
+                    keyword.arguments_line.unwrap_or(keyword.line),
+                    keyword.name
+                ));
+            }
             let embedded = match Embedded::parse(&keyword.name) {
                 Ok(embedded) => embedded,
                 Err(error) => {
@@ -888,6 +1068,9 @@ impl Runner {
         let mut candidates = Vec::new();
         for keywords in files {
             for (index, (key, embedded)) in keywords.entries.iter().enumerate() {
+                if keywords.file.keywords[index].name.is_empty() {
+                    continue;
+                }
                 candidates.push((
                     Target::User {
                         keywords: keywords.clone(),
@@ -1004,6 +1187,15 @@ impl Runner {
     }
 
     fn resolve(&self, name: &str, frame: &Frame) -> Result<Resolved, Failure> {
+        self.resolve_name(name, frame, true)
+    }
+
+    fn resolve_name(
+        &self,
+        name: &str,
+        frame: &Frame,
+        interpolate: bool,
+    ) -> Result<Resolved, Failure> {
         if name.trim().is_empty() {
             return Err(Failure::syntax("Keyword name cannot be empty."));
         }
@@ -1016,10 +1208,12 @@ impl Runner {
         if let Some(found) = Self::resolve_once(name, frame)? {
             return Ok(found);
         }
-        if contains_variable(name) && !self.options.dry_run {
+        // Replacement text can itself contain variable syntax or a cycle.
+        // Interpolate the original cell only, then resolve its literal value.
+        if interpolate && contains_variable(name) && !self.options.dry_run {
             if let Ok(replaced) = self.vars.replace_string(name) {
                 if replaced != name {
-                    return self.resolve(&replaced, frame);
+                    return self.resolve_name(&replaced, frame, false);
                 }
             }
         }
@@ -1104,7 +1298,18 @@ impl Runner {
         if teardown {
             self.teardown_depth += 1;
         }
+        let previous = if teardown {
+            self.pass_message.take()
+        } else {
+            None
+        };
         let result = self.call_inner(name, args, assign, kind, frame);
+        if teardown && self.pass_message.is_none() {
+            self.pass_message = previous;
+        }
+        if self.test.is_none() && kind.is_some() && self.depth == 0 {
+            self.pass_message = None;
+        }
         if teardown {
             self.teardown_depth -= 1;
         }
@@ -1218,6 +1423,21 @@ impl Runner {
             },
             Err(failure) => Err(failure),
         };
+        if !self.options.dry_run && result.is_ok() {
+            for variable in assign {
+                if let Some((_, name)) = bare_name(variable) {
+                    if let Some(value) = self.vars.get(crate::convert::typed_name(name).0) {
+                        let text = value.assignment_text();
+                        if let Some(body) = self.recording.last_mut() {
+                            body.push(Item::Message(now_message(
+                                "INFO",
+                                format!("{variable} = {text}"),
+                            )));
+                        }
+                    }
+                }
+            }
+        }
         let mut body = self.recording.pop().unwrap_or_default();
         let dry_library = self.options.dry_run && result.is_ok() && is_library;
         match &result {
@@ -1252,35 +1472,82 @@ impl Runner {
             return Ok(());
         }
         if let [single] = assign {
+            if single.ends_with(']') {
+                if let Some((base, key)) = single.strip_suffix(']').and_then(|s| s.split_once("}["))
+                {
+                    let name = base.get(2..).ok_or_else(|| {
+                        Failure::syntax(format!("Invalid variable name '{single}'."))
+                    })?;
+                    let index = self.vars.replace_scalar(key).map_err(Failure::fail)?;
+                    let mut container = self
+                        .vars
+                        .get(name)
+                        .ok_or_else(|| Failure::fail(format!("Variable '{base}}}' not found.")))?;
+                    let target = match container {
+                        Value::Dict(_) | Value::TypedDict(_) => "DotDict",
+                        Value::Tuple(_) => {
+                            return Err(Failure::fail(format!(
+                            "Variable '{base}}}' is tuple and does not support item assignment."
+                        )))
+                        }
+                        _ => crate::builtin::type_name(&container),
+                    };
+                    let value = assignment_value(single, value).map_err(|e|
+                        Failure::fail(format!("Setting value to {target} variable '{base}}}' at index [{key}] failed: {e}"))
+                    )?;
+                    match &mut container {
+                        Value::Dict(_) | Value::TypedDict(_) => {
+                            container.insert(index, value).map_err(Failure::fail)?;
+                        }
+                        Value::List(items) => {
+                            let i = index
+                                .to_robot_string()
+                                .parse::<i64>()
+                                .map_err(|_| Failure::fail("Invalid list index."))?;
+                            let pos = if i < 0 { items.len() as i64 + i } else { i };
+                            *items.get_mut(pos as usize).ok_or_else(|| {
+                                Failure::fail("List assignment index out of range.")
+                            })? = value;
+                        }
+                        _ => return Err(Failure::fail(format!("Cannot assign to '{single}'."))),
+                    }
+                    self.vars.set_local(name, container);
+                    return Ok(());
+                }
+            }
             let (decoration, name) = bare_name(single)
                 .ok_or_else(|| Failure::syntax(format!("Invalid variable name '{single}'.")))?;
-            let value = match (decoration, value) {
-                ('@', list @ Value::List(_)) => list,
-                ('@', other) => {
-                    return Err(Failure::fail(format!(
-                        "Cannot set variable '{single}': Expected list-like value, got {}.",
-                        other.repr()
-                    )))
-                }
-                ('&', dict @ Value::Dict(_)) => dict,
-                ('&', other) => {
-                    return Err(Failure::fail(format!(
-                        "Cannot set variable '{single}': Expected dictionary-like value, got {}.",
-                        other.repr()
-                    )))
-                }
-                (_, value) => value,
-            };
-            self.vars.set_local(name, value);
+            let value = assignment_value(single, value)
+                .map_err(|e| Failure::fail(format!("Setting variable '{single}' failed: {e}")))?;
+            self.set_assignment(decoration, name, value)?;
             return Ok(());
         }
-        let Value::List(items) = value else {
-            return Err(Failure::fail(format!(
-                "Cannot set variables: Expected list-like value, got {}.",
-                value.repr()
-            )));
+        let value = if matches!(value, Value::None) {
+            Value::List(vec![
+                Value::None;
+                assign.iter().filter(|v| !v.starts_with('@')).count()
+            ])
+        } else {
+            value
         };
-        let has_list = assign.last().is_some_and(|last| last.starts_with('@'));
+        let items = value.into_sequence().map_err(|v| {
+            Failure::fail(format!(
+                "Cannot set variables: Expected list-like value, got {}.",
+                crate::builtin::type_name(&v)
+            ))
+        })?;
+        let list_index = assign.iter().position(|v| v.starts_with('@'));
+        if assign.iter().filter(|v| v.starts_with('@')).count() > 1 {
+            return Err(Failure::syntax(
+                "Assignment can contain only one list variable.",
+            ));
+        }
+        if assign.iter().any(|v| v.starts_with('&')) {
+            return Err(Failure::syntax(
+                "Dictionary variable cannot be assigned with other variables.",
+            ));
+        }
+        let has_list = list_index.is_some();
         let fixed = if has_list {
             assign.len() - 1
         } else {
@@ -1289,23 +1556,37 @@ impl Runner {
         if (!has_list && items.len() != fixed) || (has_list && items.len() < fixed) {
             return Err(Failure::fail(format!(
                 "Cannot set variables: Expected {}{} return values, got {}.",
-                if has_list { "at least " } else { "" },
                 fixed,
+                if has_list { " or more" } else { "" },
                 items.len()
             )));
         }
+        let rest = items.len() - fixed;
         let mut items = items.into_iter();
-        for variable in assign.iter().take(fixed) {
-            let (_, name) = bare_name(variable)
+        for (i, variable) in assign.iter().enumerate() {
+            let (decoration, name) = bare_name(variable)
                 .ok_or_else(|| Failure::syntax(format!("Invalid variable name '{variable}'.")))?;
-            self.vars
-                .set_local(name, items.next().unwrap_or(Value::None));
+            let value = if Some(i) == list_index {
+                Value::List(items.by_ref().take(rest).collect())
+            } else {
+                items.next().unwrap_or(Value::None)
+            };
+            self.set_assignment(decoration, name, value)?;
         }
-        if has_list {
-            if let Some((_, name)) = assign.last().and_then(|last| bare_name(last)) {
-                self.vars.set_local(name, Value::List(items.collect()));
-            }
-        }
+        Ok(())
+    }
+
+    fn set_assignment(
+        &mut self,
+        decoration: char,
+        name: &str,
+        value: Value,
+    ) -> Result<(), Failure> {
+        let (name, ty) = crate::convert::typed_name(name);
+        let name = self.vars.replace_string(name).map_err(Failure::fail)?;
+        let value = crate::convert::variable(value, decoration, ty, "Return value")
+            .map_err(Failure::fail)?;
+        self.vars.set_local(&name, value);
         Ok(())
     }
 
@@ -1421,9 +1702,12 @@ impl Runner {
                         )));
                     }
                 }
-                crate::builtin::dry_run_children(self, &library.name, &keyword.name, cells, frame);
+                crate::builtin::dry_run_children(self, &library.name, &keyword.name, cells, frame)?;
             }
             return Ok(Value::None);
+        }
+        if matches!(keyword.implementation, Implementation::Deferred) {
+            return self.deferred(&keyword, args, frame);
         }
         let Implementation::Native(run) = keyword.implementation else {
             self.pending_used
@@ -1492,6 +1776,9 @@ impl Runner {
         args: CallArgs<'_>,
         inner: &Frame,
     ) -> KwResult {
+        if keyword.body.is_empty() && keyword.legacy_return.is_empty() {
+            return Err(Failure::syntax("User keyword cannot be empty."));
+        }
         self.depth += 1;
         if self.depth > 100 {
             self.depth -= 1;
@@ -1503,23 +1790,38 @@ impl Runner {
         let mut bindings: Vec<(String, Value)> = Vec::new();
         let binding = (|| -> Result<(), Failure> {
             if let Some(embedded) = Embedded::parse(&keyword.name).ok().flatten() {
-                if self.options.dry_run {
-                    return Ok(());
+                if !self.options.dry_run {
+                    for (name, value) in self.embedded_values(resolved, &embedded)? {
+                        bindings.push((format!("${{{name}}}"), value));
+                    }
                 }
-                for (name, value) in self.embedded_values(resolved, &embedded)? {
-                    bindings.push((format!("${{{name}}}"), value));
-                }
-                return Ok(());
             }
-            let (spec, decorated) = user_spec(&keyword.arguments);
+            let (spec, decorated) = user_spec(&keyword.arguments).map_err(Failure::syntax)?;
+            if let CallArgs::Raw(cells) = &args {
+                use crate::library::RawArg;
+                let mut named = false;
+                for item in split_raw(cells, &spec) {
+                    match item {
+                        RawArg::Named(..) => named = true,
+                        RawArg::Positional(text)
+                            if text.starts_with('&')
+                                && crate::vars::is_collection_reference(text) =>
+                        {
+                            named = true
+                        }
+                        RawArg::Positional(_) if named => {
+                            return Err(Failure::syntax(format!(
+                                "Keyword '{}' got positional argument after named arguments.",
+                                keyword.name
+                            )))
+                        }
+                        _ => {}
+                    }
+                }
+            }
             if self.options.dry_run {
                 if let CallArgs::Raw(cells) = &args {
-                    let owner = resolved.owner().unwrap_or_else(|| "".into());
-                    let owner = if owner.is_empty() {
-                        "".to_string()
-                    } else {
-                        owner
-                    };
+                    let owner = resolved.owner().unwrap_or_default();
                     check_count(&owner, &keyword.name, cells, &spec).map_err(|message| {
                         Failure::syntax(message.replace("Keyword '.", "Keyword '"))
                     })?;
@@ -1536,6 +1838,7 @@ impl Runner {
             let vars = &self.vars;
             let mut bound = bind_with(&owner, &keyword.name, pairs, &spec, &mut |default| {
                 vars.replace_scalar(default)
+                    .map_err(|e| format!("Resolving argument default values failed: {e}"))
             })
             .map_err(|message| Failure::syntax(message.replace("Keyword '.", "Keyword '")))?;
             let mut decorated = decorated.into_iter();
@@ -1564,27 +1867,50 @@ impl Runner {
         }
         let mut scope = Scope::default();
         for (variable, value) in bindings {
-            if let Some((_, name)) = bare_name(&variable) {
-                scope.set(name, value);
+            if let Some((kind, raw)) = bare_name(&variable) {
+                let (name, ty) = crate::convert::typed_name(raw);
+                let converted =
+                    crate::convert::variable(value, kind, ty, &format!("Argument '{name}'"));
+                match converted {
+                    Ok(v) => scope.set(name, v),
+                    Err(message) => {
+                        self.depth -= 1;
+                        return Err(Failure::fail(message));
+                    }
+                }
             }
         }
         self.vars.locals.push(scope);
-        let pushed_timeout = match keyword
+        let timeout = keyword
             .timeout
             .as_deref()
-            .map(|t| self.vars.replace_string(t))
-        {
-            Some(Ok(text)) => match parse_time(&text) {
-                Ok(duration) => {
-                    self.keyword_deadlines.push((
-                        Instant::now() + duration,
-                        format!("Keyword timeout {} exceeded.", format_time(duration)),
-                    ));
-                    true
-                }
-                Err(_) => false,
-            },
-            _ => false,
+            .map(|raw| {
+                self.vars.replace_string(raw).and_then(|t| {
+                    if t.trim().is_empty() || t.trim().eq_ignore_ascii_case("NONE") {
+                        Ok(Duration::ZERO)
+                    } else {
+                        parse_time(&t)
+                    }
+                })
+            })
+            .transpose();
+        let pushed_timeout = match timeout {
+            Ok(Some(duration)) if !duration.is_zero() => {
+                self.keyword_deadlines.push((
+                    Instant::now() + duration,
+                    format!("Keyword timeout {} exceeded.", format_time(duration)),
+                ));
+                true
+            }
+            Ok(_) => false,
+            Err(e) if !self.options.dry_run => {
+                self.vars.locals.pop();
+                self.depth -= 1;
+                return Err(Failure::syntax(format!(
+                    "Setting keyword timeout failed: {e}"
+                )));
+            }
+            Err(_) => false,
         };
         // Robot 7's keyword setup: when it fails, the body does not run, the teardown does.
         let setup = match keyword.setup.call() {
@@ -1613,10 +1939,26 @@ impl Runner {
                     self.return_value(&keyword.legacy_return)
                 }
             }
+            Err(Stop::Break | Stop::Continue) => {
+                Err(Failure::syntax("Loop control cannot leave a keyword."))
+            }
             Err(Stop::Return(value)) => Ok(value),
             Err(Stop::Failed(failure)) => Err(failure),
         };
         if let Some(teardown) = keyword.teardown.call() {
+            let (status, message) = match &result {
+                Ok(_) => ("PASS", String::new()),
+                Err(f) => (
+                    if f.kind == FailureKind::Skip {
+                        "SKIP"
+                    } else {
+                        "FAIL"
+                    },
+                    f.message.clone(),
+                ),
+            };
+            self.vars.set_local("KEYWORD STATUS", Value::str(status));
+            self.vars.set_local("KEYWORD MESSAGE", Value::Str(message));
             let teardown = teardown.clone();
             if let Err(failure) = self.call(
                 &teardown.name,
@@ -1677,17 +2019,24 @@ impl Runner {
         for step in steps {
             ran += 1;
             match self.run_step(step, frame, templated) {
+                Ok(()) if self.pass_message.is_some() => {
+                    self.not_run(&steps[ran..], frame);
+                    break;
+                }
                 Ok(()) => {}
-                Err(Stop::Return(value)) => {
+                Err(flow @ (Stop::Return(_) | Stop::Break | Stop::Continue)) => {
+                    self.not_run(&steps[ran..], frame);
                     if let Some(failure) = combine(failures) {
                         return Err(Stop::Failed(failure));
                     }
-                    return Err(Stop::Return(value));
+                    return Err(flow);
                 }
                 Err(Stop::Failed(failure)) => {
-                    let stop_now = !self.can_continue(&failure, templated);
+                    let allow = std::mem::take(&mut self.continue_failure) && failure.ignorable();
+                    let stop_now = !allow && !self.can_continue(&failure, templated);
                     failures.push(failure);
                     if stop_now {
+                        self.not_run(&steps[ran..], frame);
                         break;
                     }
                 }
@@ -1717,6 +2066,7 @@ impl Runner {
         continue_on_failure: bool,
     ) -> Result<(), Stop> {
         match step {
+            Step::Control(control) => self.run_control(control, frame, continue_on_failure),
             Step::Call(call) => {
                 self.call(
                     &call.name,
@@ -1725,6 +2075,9 @@ impl Runner {
                     None,
                     frame,
                 )?;
+                if let Some(value) = self.pending_return.take() {
+                    return Err(Stop::Return(value));
+                }
                 Ok(())
             }
             Step::Row { args, .. } => {
@@ -1740,7 +2093,41 @@ impl Runner {
                 Ok(())
             }
             Step::For(for_loop) => self.run_for(for_loop, frame, continue_on_failure),
-            Step::If { branches, .. } => self.run_if(branches, frame, continue_on_failure),
+            Step::If {
+                line,
+                assign,
+                branches,
+            } => {
+                if assign.is_empty() {
+                    return self.run_if(branches, frame, continue_on_failure);
+                }
+                let mut arms = branches.clone();
+                if !arms.iter().any(|b| b.kind == BranchKind::Else) {
+                    arms.push(crate::model::Branch {
+                        line: *line,
+                        kind: BranchKind::Else,
+                        error: None,
+                        condition: None,
+                        body: vec![Step::Call(Call {
+                            line: *line,
+                            assign: vec![],
+                            name: "BuiltIn.Set Variable".into(),
+                            args: vec!["${NONE}".into()],
+                        })],
+                    });
+                }
+                for branch in &mut arms {
+                    if let [Step::Call(call)] = branch.body.as_mut_slice() {
+                        call.assign = assign.clone()
+                    } else {
+                        return Err(Failure::syntax(
+                            "Inline IF assignment requires a keyword call.",
+                        )
+                        .into());
+                    }
+                }
+                self.run_if(&arms, frame, continue_on_failure)
+            }
             Step::Return { values, .. } => {
                 let mut timing = Timing::start();
                 let value = self.return_value(values)?;
@@ -1778,16 +2165,42 @@ impl Runner {
         continue_on_failure: bool,
     ) -> Result<(), Stop> {
         let mut timing = Timing::start();
+        let (values, options) = for_loop.arguments();
         let mut result = ForResult {
-            flavor: for_loop.flavor.clone(),
+            options,
+            // As in Robot's ForBuilder, report malformed headers as failed
+            // IN loops. Schema 5 does not allow an empty or arbitrary flavor.
+            flavor: if for_loop.flavor.is_empty() {
+                "IN".into()
+            } else {
+                for_loop.flavor.clone()
+            },
             variables: for_loop.variables.clone(),
-            values: for_loop.values.clone(),
+            values,
             iterations: Vec::new(),
             status: Status::Pass,
             message: String::new(),
             timing: Timing::start(),
         };
-        let rounds: Result<Vec<Vec<(String, Value)>>, Failure> = if self.options.dry_run {
+        let rounds = if for_loop.flavor.is_empty() {
+            Err(Failure::syntax(
+                "FOR loop has no 'IN' or other valid separator.",
+            ))
+        } else if for_loop.variables.is_empty() {
+            Err(Failure::syntax("FOR loop has no loop variables."))
+        } else if let Some(v) = for_loop
+            .variables
+            .iter()
+            .find(|v| !matches!(bare_name(v), Some(('$', _))))
+        {
+            Err(Failure::syntax(format!(
+                "FOR loop has invalid loop variable '{v}'."
+            )))
+        } else if result.values.is_empty() {
+            Err(Failure::syntax("FOR loop has no values."))
+        } else if for_loop.body.is_empty() {
+            Err(Failure::syntax("FOR loop cannot be empty."))
+        } else if self.options.dry_run {
             Ok(vec![for_loop
                 .variables
                 .iter()
@@ -1804,6 +2217,22 @@ impl Runner {
                 outcome = Err(Stop::Failed(failure));
             }
             Ok(rounds) => {
+                if rounds.is_empty() {
+                    result.status = Status::NotRun;
+                    self.recording.push(Vec::new());
+                    self.not_run(&for_loop.body, frame);
+                    result.iterations.push(Iteration {
+                        variables: for_loop
+                            .variables
+                            .iter()
+                            .map(|v| (v.clone(), String::new()))
+                            .collect(),
+                        body: self.recording.pop().unwrap_or_default(),
+                        status: Status::NotRun,
+                        message: String::new(),
+                        timing: Timing::start(),
+                    });
+                }
                 let mut failures = Vec::new();
                 for round in rounds {
                     let mut iteration_timing = Timing::start();
@@ -1834,7 +2263,9 @@ impl Runner {
                     let (status, message) = match &body_result {
                         Ok(()) => (Status::Pass, String::new()),
                         Err(Stop::Failed(failure)) => (Status::Fail, failure.message.clone()),
-                        Err(Stop::Return(_)) => (Status::Pass, String::new()),
+                        Err(Stop::Return(_) | Stop::Break | Stop::Continue) => {
+                            (Status::Pass, String::new())
+                        }
                     };
                     result.iterations.push(Iteration {
                         variables: shown,
@@ -1844,7 +2275,9 @@ impl Runner {
                         timing: iteration_timing,
                     });
                     match body_result {
-                        Ok(()) => {}
+                        Ok(()) if self.pass_message.is_some() => break,
+                        Err(Stop::Break) => break,
+                        Ok(()) | Err(Stop::Continue) => {}
                         Err(Stop::Return(value)) => {
                             outcome = Err(Stop::Return(value));
                             break;
@@ -1883,99 +2316,6 @@ impl Runner {
         outcome
     }
 
-    fn for_rounds(&self, for_loop: &ForLoop) -> Result<Vec<Vec<(String, Value)>>, Failure> {
-        let variables = &for_loop.variables;
-        if variables.is_empty() {
-            return Err(Failure::syntax("FOR loop has no loop variables."));
-        }
-        let flavor = for_loop
-            .flavor
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let args = self
-            .vars
-            .replace_args(&for_loop.values)
-            .map_err(Failure::fail)?;
-        let mut values = Vec::new();
-        let mut items = Vec::new();
-        for arg in args {
-            match arg {
-                Arg::Positional(value) => values.push(value),
-                Arg::Named(key, value) => items.push((key, value)),
-            }
-        }
-        match flavor.as_str() {
-            "IN" => {
-                if !items.is_empty() {
-                    if variables.len() != 2 || !values.is_empty() {
-                        return Err(Failure::fail(
-                            "FOR loop over a dictionary needs exactly two loop variables.",
-                        ));
-                    }
-                    return Ok(items
-                        .into_iter()
-                        .map(|(key, value)| {
-                            vec![
-                                (variables[0].clone(), Value::Str(key)),
-                                (variables[1].clone(), value),
-                            ]
-                        })
-                        .collect());
-                }
-                if values.len() % variables.len() != 0 {
-                    return Err(Failure::fail(format!(
-                        "Number of FOR loop values should be multiple of its variables. Got {} variables but {} values.",
-                        variables.len(),
-                        values.len()
-                    )));
-                }
-                Ok(values
-                    .chunks(variables.len())
-                    .map(|chunk| {
-                        variables
-                            .iter()
-                            .cloned()
-                            .zip(chunk.iter().cloned())
-                            .collect()
-                    })
-                    .collect())
-            }
-            "IN RANGE" => {
-                let numbers: Result<Vec<i64>, Failure> = values
-                    .iter()
-                    .map(|value| {
-                        let text = value.to_robot_string();
-                        text.trim().parse::<i64>().map_err(|_| {
-                            Failure::fail(format!("Invalid FOR IN RANGE argument '{text}'."))
-                        })
-                    })
-                    .collect();
-                let numbers = numbers?;
-                let (start, end, step) = match numbers.as_slice() {
-                    [end] => (0, *end, 1),
-                    [start, end] => (*start, *end, 1),
-                    [start, end, step] if *step != 0 => (*start, *end, *step),
-                    _ => {
-                        return Err(Failure::fail(
-                            "FOR IN RANGE expects one to three arguments.",
-                        ))
-                    }
-                };
-                let mut rounds = Vec::new();
-                let mut current = start;
-                while (step > 0 && current < end) || (step < 0 && current > end) {
-                    rounds.push(vec![(variables[0].clone(), Value::Int(current))]);
-                    current += step;
-                }
-                Ok(rounds)
-            }
-            other => Err(Failure::syntax(format!(
-                "FOR loop flavor '{other}' is not supported by robot-rust."
-            ))),
-        }
-    }
-
     fn run_if(
         &mut self,
         branches: &[crate::model::Branch],
@@ -1986,6 +2326,42 @@ impl Runner {
         let mut results = Vec::new();
         let mut outcome = Ok(());
         let mut taken = false;
+        // Validate all headers before executing any body. A structural error
+        // belongs to the first branch even when it is in an unselected ELSE.
+        let mut seen_else = false;
+        let structural = branches.iter().find_map(|branch| {
+            if let Some(message) = &branch.error {
+                return Some(message.clone());
+            }
+            let label = match branch.kind {
+                BranchKind::If => "IF",
+                BranchKind::ElseIf => "ELSE IF",
+                BranchKind::Else => "ELSE",
+            };
+            if branch.kind != BranchKind::Else
+                && branch
+                    .condition
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                return Some(format!("{label} must have a condition."));
+            }
+            if branch.body.is_empty() {
+                return Some(format!("{label} branch cannot be empty."));
+            }
+            if seen_else {
+                return Some(
+                    if branch.kind == BranchKind::Else {
+                        "Only one ELSE allowed."
+                    } else {
+                        "ELSE IF not allowed after ELSE."
+                    }
+                    .to_string(),
+                );
+            }
+            seen_else = branch.kind == BranchKind::Else;
+            None
+        });
         for branch in branches {
             let mut branch_timing = Timing::start();
             let kind = match branch.kind {
@@ -1997,12 +2373,10 @@ impl Runner {
                 .condition
                 .as_deref()
                 .filter(|condition| !condition.trim().is_empty());
-            let run_this = if branch.kind != BranchKind::Else && condition.is_none() {
-                // Robot raises a DataError, in a dry run too.
-                if outcome.is_ok() {
-                    outcome = Err(Stop::Failed(Failure::syntax(format!(
-                        "{kind} must have a condition."
-                    ))));
+            let mut invalid = None;
+            let run_this = if let Some(error) = &structural {
+                if results.is_empty() {
+                    invalid = Some(error.clone());
                 }
                 false
             } else if self.options.dry_run {
@@ -2012,13 +2386,11 @@ impl Runner {
             } else {
                 match condition {
                     None => true,
-                    Some(condition) => match expr::evaluate(condition, &self.vars) {
+                    Some(condition) => match expr::calculate(condition, &self.vars) {
                         Ok(value) => value.truthy(),
                         Err(message) => {
                             // Robot raises a DataError: the test stops even when templated.
-                            outcome = Err(Stop::Failed(Failure::syntax(format!(
-                                "Invalid IF condition: {message}"
-                            ))));
+                            invalid = Some(format!("Invalid {kind} condition: {message}"));
                             false
                         }
                     },
@@ -2032,14 +2404,26 @@ impl Runner {
                 match self.run_body(&branch.body, frame, continue_on_failure) {
                     Ok(()) => status = Status::Pass,
                     Err(Stop::Failed(failure)) => {
-                        status = Status::Fail;
+                        status = if failure.kind == FailureKind::Skip {
+                            Status::Skip
+                        } else {
+                            Status::Fail
+                        };
                         message = failure.message.clone();
                         outcome = Err(Stop::Failed(failure));
                     }
-                    Err(Stop::Return(value)) => {
+                    Err(flow) => {
                         status = Status::Pass;
-                        outcome = Err(Stop::Return(value));
+                        outcome = Err(flow);
                     }
+                }
+            } else {
+                self.not_run(&branch.body, frame);
+                if let Some(error) = invalid {
+                    status = Status::Fail;
+                    message = error.clone();
+                    self.log("FAIL", error.clone());
+                    outcome = Err(Stop::Failed(Failure::syntax(error)));
                 }
             }
             let body = self.recording.pop().unwrap_or_default();
@@ -2055,6 +2439,9 @@ impl Runner {
         }
         timing.stop();
         let (status, message) = match &outcome {
+            Err(Stop::Failed(failure)) if failure.kind == FailureKind::Skip => {
+                (Status::Skip, failure.message.clone())
+            }
             Err(Stop::Failed(failure)) => (Status::Fail, failure.message.clone()),
             _ => (Status::Pass, String::new()),
         };
@@ -2078,7 +2465,19 @@ impl Runner {
         let Some(call) = fixture.call() else {
             return (None, None);
         };
-        let call = call.clone();
+        let mut call = call.clone();
+        if contains_variable(&call.name)
+            && !matches!(Self::resolve_once(&call.name, frame), Ok(Some(_)))
+        {
+            match self.vars.replace_string(&call.name) {
+                Ok(name) if name.is_empty() || name.eq_ignore_ascii_case("NONE") => {
+                    return (None, None)
+                }
+                Ok(name) => call.name = name,
+                Err(_) if self.options.dry_run => return (None, None),
+                Err(msg) => return (None, Some(Failure::fail(msg))),
+            }
+        }
         self.recording.push(Vec::new());
         let result = self.call(
             &call.name,
@@ -2102,8 +2501,12 @@ impl Runner {
         let metadata = self.options.metadata.clone();
         let mut result = self.run_suite(root, "s1", "", None);
         for (name, value) in metadata {
+            result
+                .metadata
+                .retain(|(key, _)| normalize(key) != normalize(&name));
             result.metadata.push((name, value));
         }
+        result.metadata.sort_by_key(|(k, _)| normalize(k));
         self.close_instances("");
         for listener in &mut self.listeners {
             listener.close();
@@ -2118,12 +2521,21 @@ impl Runner {
         }
     }
 
+    fn any_runnable(&self, node: &SuiteNode) -> bool {
+        node.tests.iter().any(|test| {
+            self.settings
+                .skip
+                .reason(&test.tags, "robot:skip")
+                .is_none()
+        }) || node.children.iter().any(|c| self.any_runnable(c))
+    }
+
     fn run_suite(
         &mut self,
         node: &mut SuiteNode,
         id: &str,
         parent_long: &str,
-        parent_failure: Option<String>,
+        parent_failure: Option<(Status, String)>,
     ) -> SuiteResult {
         let mut timing = Timing::start();
         let long = if parent_long.is_empty() {
@@ -2156,7 +2568,8 @@ impl Runner {
             timing: Timing::start(),
         };
         self.suite_ids.push(id.to_string());
-        let mut scope = self.vars.suites.last().cloned().unwrap_or_default();
+        let mut scope = self.child_vars.last().cloned().unwrap_or_default();
+        self.child_vars.push(scope.clone());
         scope.set("SUITE NAME", Value::str(long.clone()));
         scope.set(
             "SUITE SOURCE",
@@ -2171,17 +2584,41 @@ impl Runner {
             "SUITE DOCUMENTATION",
             Value::str(result.doc.clone().unwrap_or_default()),
         );
+        if parent_long.is_empty() && self.settings.doc.is_some() {
+            result.doc = self.settings.doc.clone();
+        }
+        scope.set(
+            "SUITE METADATA",
+            Value::Dict(
+                result
+                    .metadata
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::str(v)))
+                    .collect(),
+            ),
+        );
         self.vars.suites.push(scope);
         let _ = writeln!(std::io::stdout(), "{long}");
         // After a fatal error or a graceful stop, a suite that has not started yet runs
         // neither its setup nor its teardown, and its tests are failed without running.
-        let started = self.fatal.is_none();
+        let started =
+            self.fatal.is_none() && !self.exit_on_failure_triggered && self.any_runnable(node);
 
         let mut namespace = None;
         let mut suite_messages = Vec::new();
         if let Some(file) = node.file.clone() {
             let built = Rc::new(self.namespace(file.clone()));
             self.suite_variables(&file, &built);
+            result.doc = result.doc.as_deref().map(|d| self.vars.display_text(d));
+            for (_, value) in &mut result.metadata {
+                *value = self.vars.display_text(value);
+            }
+            if let Some(scope) = self.vars.suites.last_mut() {
+                scope.set(
+                    "SUITE DOCUMENTATION",
+                    Value::str(result.doc.clone().unwrap_or_default()),
+                );
+            }
             // Library listeners may add tests or metadata.
             let mut messages = Vec::new();
             for library in built
@@ -2205,6 +2642,7 @@ impl Runner {
         }
 
         let mut failure = parent_failure.clone();
+        let mut skipped = matches!(parent_failure, Some((Status::Skip, _)));
         // What library `start_suite` hooks logged: the console shows it, warnings and
         // errors go to the run's errors, and an error fails the suite before its setup.
         let mut start_error = None;
@@ -2223,7 +2661,7 @@ impl Runner {
         if let Some(text) = start_error {
             if failure.is_none() && started {
                 result.message = format!("Suite setup failed:\n{text}");
-                failure = Some(format!("Parent suite setup failed:\n{text}"));
+                failure = Some((Status::Fail, format!("Parent suite setup failed:\n{text}")));
                 teardown_allowed = false;
             }
         }
@@ -2239,10 +2677,16 @@ impl Runner {
             if let Some(message) = stop {
                 self.error(message.clone());
                 result.message = format!("Suite setup failed:\n{message}");
-                failure = Some(format!("Parent suite setup failed:\n{message}"));
+                failure = Some((
+                    Status::Fail,
+                    format!("Parent suite setup failed:\n{message}"),
+                ));
                 self.fatal = Some(message);
             }
         }
+        // A suite fixture can set test variables for the matching teardown.
+        // Neither the tests nor nested suites inherit these variables.
+        self.vars.test = Some(Scope::default());
         if failure.is_none() && started {
             if let (Some(namespace), Some(file)) = (&namespace, &node.file) {
                 let frame = self.suite_frame(namespace.clone(), &file.path);
@@ -2258,11 +2702,19 @@ impl Runner {
                 }
                 result.setup = setup;
                 if let Some(setup_failure) = setup_failure {
-                    result.message = format!("Suite setup failed:\n{}", setup_failure.message);
-                    failure = Some(format!(
-                        "Parent suite setup failed:\n{}",
-                        setup_failure.message
-                    ));
+                    let text = &setup_failure.message;
+                    skipped = setup_failure.kind == FailureKind::Skip;
+                    if skipped {
+                        result.message = format!("Skipped in suite setup:\n{text}");
+                        failure = Some((
+                            Status::Skip,
+                            format!("Skipped in parent suite setup:\n{text}"),
+                        ));
+                    } else {
+                        result.message = format!("Suite setup failed:\n{text}");
+                        failure =
+                            Some((Status::Fail, format!("Parent suite setup failed:\n{text}")));
+                    }
                     if setup_failure.kind == FailureKind::Fatal {
                         self.fatal = Some(setup_failure.message);
                     }
@@ -2270,6 +2722,7 @@ impl Runner {
             }
         }
 
+        let fixture_vars = self.vars.test.take();
         for (index, child) in node.children.iter_mut().enumerate() {
             let child_id = format!("{id}-s{}", index + 1);
             let child_result = self.run_suite(child, &child_id, &long, failure.clone());
@@ -2284,14 +2737,38 @@ impl Runner {
                     namespace.clone(),
                     &file.as_ref().map(|f| f.path.clone()).unwrap_or_default(),
                 );
-                let test_result = self.run_test(test, &test_id, failure.as_deref(), &frame);
+                let test_result = self.run_test(test, &test_id, failure.as_ref(), &frame);
                 for listener in &mut self.listeners {
                     listener.end_test(&long, result.source.as_deref(), &test_result);
                 }
+                self.vars
+                    .global
+                    .set("PREV TEST NAME", Value::str(&test_result.name));
+                self.vars
+                    .global
+                    .set("PREV TEST STATUS", Value::str(test_result.status.as_str()));
+                self.vars
+                    .global
+                    .set("PREV TEST MESSAGE", Value::str(&test_result.message));
                 result.tests.push(test_result);
             }
         }
 
+        let before = result.counts();
+        if let Some(scope) = self.vars.suites.last_mut() {
+            let status = if skipped {
+                "SKIP"
+            } else if before.fail > 0 || failure.is_some() {
+                "FAIL"
+            } else if before.pass == 0 && before.skip > 0 {
+                "SKIP"
+            } else {
+                "PASS"
+            };
+            scope.set("SUITE STATUS", Value::str(status));
+            scope.set("SUITE MESSAGE", Value::str(&result.message));
+        }
+        self.vars.test = fixture_vars;
         if parent_failure.is_none() && teardown_allowed {
             if let (Some(namespace), Some(file)) = (&namespace, &node.file) {
                 let frame = self.suite_frame(namespace.clone(), &file.path);
@@ -2300,7 +2777,10 @@ impl Runner {
                 result.teardown = teardown;
                 if let Some(teardown_failure) = teardown_failure {
                     let text = teardown_failure.message;
-                    result.message = if result.message.is_empty() {
+                    result.message = if teardown_failure.kind == FailureKind::Skip {
+                        skipped = true;
+                        format!("Skipped in suite teardown:\n{text}")
+                    } else if result.message.is_empty() {
                         format!("Suite teardown failed:\n{text}")
                     } else {
                         format!("{}\n\nAlso suite teardown failed:\n{text}", result.message)
@@ -2311,6 +2791,7 @@ impl Runner {
             }
         }
 
+        self.vars.test = None;
         self.close_instances(id);
         if has_tests {
             for listener in &mut self.listeners {
@@ -2318,11 +2799,14 @@ impl Runner {
             }
         }
         self.vars.suites.pop();
+        self.child_vars.pop();
         self.suite_ids.pop();
         let counts = result.counts();
-        result.status = if counts.fail > 0 || !result.message.is_empty() {
+        result.status = if skipped {
+            Status::Skip
+        } else if counts.fail > 0 || !result.message.is_empty() {
             Status::Fail
-        } else if counts.pass == 0 && counts.skip > 0 {
+        } else if counts.pass == 0 {
             Status::Skip
         } else {
             Status::Pass
@@ -2333,79 +2817,185 @@ impl Runner {
     }
 
     fn suite_variables(&mut self, file: &File, namespace: &Namespace) {
-        let mut definitions: Vec<crate::model::VariableDef> = file.variables.clone();
-        for resource in &namespace.resources {
-            definitions.extend(resource.file.variables.iter().cloned());
+        self.load_variables(file, &namespace.resources, true);
+    }
+
+    pub(crate) fn configure_variables(
+        &mut self,
+        include: &[String],
+        exclude: &[String],
+        skip: &[String],
+        skip_on_failure: &[String],
+        width: usize,
+    ) {
+        let mut options = IndexMap::new();
+        options.insert("rpa".into(), Value::Bool(false));
+        for (name, items) in [
+            ("include", include),
+            ("exclude", exclude),
+            ("skip", skip),
+            ("skip_on_failure", skip_on_failure),
+        ] {
+            options.insert(
+                name.into(),
+                Value::List(items.iter().map(Value::str).collect()),
+            );
         }
-        for definition in definitions {
-            let Some((decoration, name)) = bare_name(&definition.name) else {
-                self.error(format!(
-                    "{}:{}: invalid variable name '{}'",
-                    file.path.display(),
-                    definition.line,
-                    definition.name
-                ));
-                continue;
-            };
-            // Command-line variables win over the data, and the first definition wins.
-            if self.vars.global.contains(name)
-                || self
-                    .vars
-                    .suites
-                    .last()
-                    .is_some_and(|scope| scope.contains(name) && !is_builtin_suite_variable(name))
-            {
-                continue;
-            }
-            let value = match decoration {
-                '@' => self.vars.replace_args(&definition.values).map(|args| {
-                    Value::List(
-                        args.into_iter()
-                            .map(|arg| match arg {
-                                Arg::Positional(value) => value,
-                                Arg::Named(key, value) => {
-                                    Value::Str(format!("{key}={}", value.to_robot_string()))
-                                }
+        options.insert("console_width".into(), Value::Int(width as i64));
+        self.vars.global.set("OPTIONS", Value::Dict(options));
+        self.vars
+            .global
+            .set("LOG LEVEL", Value::str(&self.log_level));
+    }
+
+    /// Resolve selectors without running setup, host hooks or keyword libraries.
+    pub(crate) fn prepare_selection(&mut self, node: &mut SuiteNode) {
+        if let Some(file) = &node.file {
+            if node.tests.iter().any(|t| {
+                t.tags.iter().any(|tag| contains_variable(tag)) || contains_variable(&t.name)
+            }) {
+                self.vars.suites.push(Scope::default());
+                self.load_variables(file, &[], false);
+                for test in &mut node.tests {
+                    test.name = self
+                        .vars
+                        .replace_string(&test.name)
+                        .unwrap_or_else(|_| test.name.clone());
+                    test.tags = normalize_tags(test.tags.iter().flat_map(|tag| {
+                        self.vars
+                            .replace_args(std::slice::from_ref(tag))
+                            .map(|args| {
+                                args.into_iter()
+                                    .map(|a| match a {
+                                        Arg::Positional(value) => value.to_robot_string(),
+                                        Arg::Named(k, v) => format!("{k}={}", v.to_robot_string()),
+                                    })
+                                    .collect::<Vec<_>>()
                             })
-                            .collect(),
-                    )
-                }),
-                '&' => self.dict_value(&definition.values),
-                _ => {
-                    if definition.values.len() == 1 {
-                        self.vars.replace_scalar(&definition.values[0])
-                    } else {
-                        definition
-                            .values
-                            .iter()
-                            .map(|cell| self.vars.replace_string(cell))
-                            .collect::<Result<Vec<_>, _>>()
-                            .map(|parts| Value::Str(parts.join(" ")))
-                    }
+                            .unwrap_or_else(|_| vec![tag.clone()])
+                    }));
                 }
-            };
-            match value {
-                Ok(value) => {
-                    if let Some(scope) = self.vars.suites.last_mut() {
-                        scope.set(name, value);
-                    }
-                }
-                Err(message) => self.error(format!(
-                    "Error in file '{}' on line {}: Setting variable '{}' failed: {message}",
-                    file.path.display(),
-                    definition.line,
-                    definition.name
-                )),
+                self.vars.suites.pop();
             }
+        }
+        for child in &mut node.children {
+            self.prepare_selection(child);
         }
     }
 
+    fn load_variables(&mut self, file: &File, resources: &[Rc<FileKeywords>], report: bool) {
+        let mut definitions: Vec<crate::model::VariableDef> = file.variables.clone();
+        for resource in resources {
+            definitions.extend(resource.file.variables.iter().cloned());
+        }
+        let mut pending = definitions;
+        // Retry forward references only while definitions are being resolved.
+        while !pending.is_empty() {
+            let before = pending.len();
+            let mut failed = Vec::new();
+            for definition in std::mem::take(&mut pending) {
+                let Some((decoration, name)) = bare_name(&definition.name) else {
+                    if !report {
+                        continue;
+                    }
+                    self.error(format!(
+                        "{}:{}: invalid variable name '{}'",
+                        file.path.display(),
+                        definition.line,
+                        definition.name
+                    ));
+                    continue;
+                };
+                let (name, ty) = crate::convert::typed_name(name);
+                let resolved = match self.vars.replace_string(name) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        failed.push((definition, e));
+                        continue;
+                    }
+                };
+                let name = &resolved;
+                // Command-line variables win over the data, and the first definition wins.
+                if self.vars.global.contains(name)
+                    || self.vars.suites.last().is_some_and(|scope| {
+                        scope.contains(name) && !is_builtin_suite_variable(name)
+                    })
+                {
+                    continue;
+                }
+                match self
+                    .definition_value(decoration, &definition.values)
+                    .and_then(|v| crate::convert::variable(v, decoration, ty, "Value"))
+                {
+                    Ok(value) => {
+                        if let Some(scope) = self.vars.suites.last_mut() {
+                            scope.set(name, value);
+                        }
+                    }
+                    Err(message) => failed.push((definition, message)),
+                }
+            }
+            if failed.len() == before {
+                if report {
+                    for (def, message) in failed {
+                        self.error(format!("Error in file '{}' on line {}: Setting variable '{}' failed: {message}",file.path.display(),def.line,def.name));
+                    }
+                }
+                break;
+            }
+            pending = failed.into_iter().map(|(d, _)| d).collect();
+        }
+    }
+
+    fn definition_value(&self, decoration: char, cells: &[String]) -> Result<Value, String> {
+        if decoration == '&' {
+            return self.dict_value(cells);
+        }
+        let (separator, cells) = if decoration == '$' {
+            match cells
+                .split_first()
+                .and_then(|(first, rest)| first.strip_prefix("SEPARATOR=").map(|sep| (sep, rest)))
+            {
+                Some((sep, rest)) => (self.vars.replace_string(sep)?, rest),
+                None if cells.len() == 1 => return self.vars.replace_scalar(&cells[0]),
+                None => (" ".to_string(), cells),
+            }
+        } else {
+            (" ".to_string(), cells)
+        };
+        let parts = self
+            .vars
+            .replace_args(cells)?
+            .into_iter()
+            .map(|a| match a {
+                Arg::Positional(v) => v,
+                Arg::Named(k, v) => Value::Str(format!("{k}={}", v.to_robot_string())),
+            })
+            .collect::<Vec<_>>();
+        Ok(if decoration == '@' {
+            Value::List(parts)
+        } else {
+            Value::Str(
+                parts
+                    .iter()
+                    .map(Value::to_robot_string)
+                    .collect::<Vec<_>>()
+                    .join(&separator),
+            )
+        })
+    }
+
     fn dict_value(&self, cells: &[String]) -> Result<Value, String> {
-        let mut dict = IndexMap::new();
+        let mut dict = Value::Dict(IndexMap::new());
         for cell in cells {
             if crate::vars::is_collection_reference(cell) && cell.starts_with('&') {
-                if let Value::Dict(items) = self.vars.replace_scalar(cell)? {
-                    dict.extend(items);
+                let entries = self
+                    .vars
+                    .replace_scalar(cell)?
+                    .into_entries()
+                    .ok_or("Expected a dictionary.")?;
+                for (key, value) in entries {
+                    dict.insert(key, value)?;
                 }
                 continue;
             }
@@ -2422,21 +3012,24 @@ impl Runner {
             let Some(index) = split else {
                 return Err(format!("Invalid dictionary variable item '{cell}'. Items must use 'name=value' syntax or be dictionary variables themselves."));
             };
-            let key = self.vars.replace_string(&cell[..index])?;
+            let key = self.vars.replace_scalar(&cell[..index])?;
             let value = self.vars.replace_scalar(&cell[index + 1..])?;
-            dict.insert(key, value);
+            dict.insert(key, value)?;
         }
-        Ok(Value::Dict(dict))
+        Ok(dict)
     }
 
     fn run_test(
         &mut self,
         test: &TestCase,
         id: &str,
-        parent_failure: Option<&str>,
+        parent_failure: Option<&(Status, String)>,
         frame: &Frame,
     ) -> TestResult {
         let timing = Timing::start();
+        self.pass_message = None;
+        self.continue_failure = false;
+        self.pending_return = None;
         let mut result = TestResult {
             id: id.to_string(),
             name: test.name.clone(),
@@ -2444,7 +3037,7 @@ impl Runner {
             setup: None,
             body: Vec::new(),
             teardown: None,
-            doc: test.doc.clone(),
+            doc: test.doc.as_deref().map(|d| self.vars.display_text(d)),
             tags: test.tags.clone(),
             timeout: test.timeout.clone(),
             status: Status::Pass,
@@ -2459,22 +3052,39 @@ impl Runner {
                 result.timing = timing;
                 result
             };
-        if self.fatal.is_some() {
-            let result = finish(
-                result,
-                timing,
-                Status::Fail,
-                "Test execution stopped due to a fatal error.".into(),
-            );
+        if self.fatal.is_some() || self.exit_on_failure_triggered {
+            result.tags.push("robot:exit".into());
+            result.tags = normalize_tags(result.tags);
+            let message = if self.fatal.is_some() {
+                "Test execution stopped due to a fatal error."
+            } else {
+                "Failure occurred and exit-on-failure mode is in use."
+            };
+            let result = finish(result, timing, Status::Fail, message.into());
             self.console_test(&result);
             return result;
         }
-        if let Some(parent) = parent_failure {
-            let result = finish(result, timing, Status::Fail, parent.to_string());
+        if let Some((status, parent)) = parent_failure {
+            let result = finish(result, timing, *status, parent.clone());
             self.console_test(&result);
             return result;
         }
 
+        if let Some(reason) = self
+            .settings
+            .skip
+            .reason(&result.tags, "robot:skip")
+            .filter(|_| !test.body.is_empty() && !test.name.is_empty())
+        {
+            let skipped = finish(
+                result,
+                timing,
+                Status::Skip,
+                format!("Test skipped using {reason}."),
+            );
+            self.console_test(&skipped);
+            return skipped;
+        }
         let mut test_scope = Scope::default();
         test_scope.set("TEST NAME", Value::str(test.name.clone()));
         test_scope.set(
@@ -2483,7 +3093,7 @@ impl Runner {
         );
         test_scope.set(
             "TEST DOCUMENTATION",
-            Value::str(test.doc.clone().unwrap_or_default()),
+            Value::str(result.doc.clone().unwrap_or_default()),
         );
         self.vars.test = Some(test_scope);
         let mut local = Scope::default();
@@ -2534,9 +3144,13 @@ impl Runner {
         }
         // Robot fails a test without a body before its setup, in a dry run too, and
         // runs neither its setup nor its teardown.
-        let empty = test.body.is_empty();
+        let empty = test.body.is_empty() || test.name.is_empty();
         if empty && outcome.is_empty() {
-            outcome.record_test(Failure::syntax("Test cannot be empty."));
+            outcome.record_test(Failure::syntax(if test.name.is_empty() {
+                "Test name cannot be empty."
+            } else {
+                "Test cannot be empty."
+            }));
         }
         if outcome.is_empty() {
             let (setup, setup_failure) = self.fixture(&test.setup, "SETUP", frame);
@@ -2545,7 +3159,7 @@ impl Runner {
                 outcome.record_setup(setup_failure);
             }
         }
-        if outcome.is_empty() {
+        if outcome.is_empty() && self.pass_message.is_none() {
             self.recording.push(Vec::new());
             let templated = test.template.is_some();
             let body = self.run_body(&test.body, frame, templated);
@@ -2554,6 +3168,9 @@ impl Runner {
                 Ok(()) => {}
                 Err(Stop::Return(_)) => {
                     outcome.record_test(Failure::syntax(RETURN_OUTSIDE_KEYWORD));
+                }
+                Err(Stop::Break | Stop::Continue) => {
+                    outcome.record_test(Failure::syntax("Loop control outside a loop."))
                 }
                 Err(Stop::Failed(body_failure)) => outcome.record_test(body_failure),
             }
@@ -2574,9 +3191,30 @@ impl Runner {
                 outcome.record_teardown(teardown_failure);
             }
         }
-        let status = outcome.status();
-        let message = outcome.message();
+        if let Some(Value::List(tags)) = self.vars.test.as_ref().and_then(|s| s.get("TEST TAGS")) {
+            result.tags = normalize_tags(tags.iter().map(Value::to_robot_string));
+        }
+        let mut status = outcome.status();
+        let mut message = if status == Status::Pass {
+            self.pass_message.take().unwrap_or_default()
+        } else {
+            outcome.message()
+        };
         let failure = outcome.fatal;
+        if status == Status::Fail && !failure {
+            if let Some(reason) = self
+                .settings
+                .skip_on_failure
+                .reason(&result.tags, "robot:skip-on-failure")
+            {
+                status = Status::Skip;
+                message =
+                    format!("Failed test skipped using {reason}.\n\nOriginal failure:\n{message}");
+            } else if self.settings.exit_on_failure {
+                self.exit_on_failure_triggered = true;
+            }
+        }
+        self.pass_message = None;
 
         // Library listeners see the finished test: its final status, as Robot's
         // `end_test(data, result)` does, and no test timeout.
@@ -2636,8 +3274,14 @@ impl Runner {
     }
 
     /// Dry-runs a nested call recorded as a child of the running keyword.
-    pub(crate) fn dry_run_nested(&mut self, name: &str, args: &[String], frame: &Frame) {
-        let _ = self.call(name, CallArgs::Raw(args), &[], None, frame);
+    pub(crate) fn dry_run_nested(
+        &mut self,
+        name: &str,
+        args: &[String],
+        frame: &Frame,
+    ) -> Result<(), Failure> {
+        self.call(name, CallArgs::Raw(args), &[], None, frame)
+            .map(|_| ())
     }
 }
 

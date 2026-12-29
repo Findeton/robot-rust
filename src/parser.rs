@@ -16,8 +16,8 @@ use anyhow::{Context, Result};
 use regex::Regex;
 
 use crate::model::{
-    Branch, BranchKind, Call, File, FileKind, Fixture, ForLoop, Import, Settings, Step, TestDef,
-    UserKeyword, VariableDef,
+    take_option, Branch, BranchKind, Call, Control, ControlKind, File, FileKind, Fixture, ForLoop,
+    Import, Settings, Step, TestDef, TryBranch, UserKeyword, VariableDef,
 };
 
 /// The error of a `RETURN` in a test, as Robot 7 gives it.
@@ -43,17 +43,34 @@ impl Statement {
         self.rows.iter().flatten().cloned().collect()
     }
 
-    /// Documentation text: cells of one row joined by a space, rows by a newline.
+    /// Continuation rows normally start on a new line. A trailing unescaped
+    /// backslash joins the next row, and a literal \n supplies its own newline.
     fn text_after_first(&self) -> String {
-        let mut rows = self.rows.iter();
-        let mut lines = Vec::new();
-        if let Some(first) = rows.next() {
-            lines.push(first.iter().skip(1).cloned().collect::<Vec<_>>().join(" "));
+        let mut text = String::new();
+        for (i, row) in self.rows.iter().enumerate() {
+            let cells = if i == 0 { &row[1..] } else { &row[..] };
+            if i == 0 && cells.is_empty() {
+                continue;
+            }
+            for (j, cell) in cells.iter().enumerate() {
+                if j > 0 {
+                    text.push(' ');
+                }
+                if crate::names::is_escaped(cell, cell.len()) {
+                    text.push_str(&cell[..cell.len() - 1]);
+                } else {
+                    text.push_str(cell);
+                }
+            }
+            let joined = cells.last().is_some_and(|cell| {
+                let end = cell.strip_suffix('n').unwrap_or(cell);
+                crate::names::is_escaped(end, end.len())
+            });
+            if !joined {
+                text.push('\n');
+            }
         }
-        for row in rows {
-            lines.push(row.join(" "));
-        }
-        lines.join("\n")
+        text.trim_end().to_string()
     }
 }
 
@@ -65,7 +82,8 @@ fn separator() -> &'static Regex {
 fn assignment() -> &'static Regex {
     static ASSIGN: OnceLock<Regex> = OnceLock::new();
     ASSIGN.get_or_init(|| {
-        Regex::new(r"^[$@&]\{[^{}]+\}(\[[^\]]*\])?( ?=)?$").expect("valid assign regex")
+        Regex::new(r"^[$@&]\{(?:[^{}]|\{[^{}]*\})+\}(\[[^\]]*\])?( ?=)?$")
+            .expect("valid assign regex")
     })
 }
 
@@ -241,10 +259,20 @@ pub fn parse_text(text: &str, path: &Path, kind: FileKind) -> File {
                 }
             }
             Section::Tests | Section::Keywords => {
+                // A leading indented row declares an item with an empty name.
+                // Preserve the item and its line so subsequent IDs stay stable.
+                if leading > 0 && !is_continuation && items.is_empty() {
+                    items.push((String::new(), row.line, Vec::new()));
+                }
                 if is_continuation {
                     if let Some((_, _, statements)) = items.last_mut() {
                         if let Some(last) = statements.last_mut() {
                             last.rows.push(data.into_iter().skip(1).collect());
+                        } else {
+                            statements.push(Statement {
+                                line: row.line,
+                                rows: vec![vec![String::new()]],
+                            });
                         }
                     }
                 } else if leading == 0 {
@@ -367,8 +395,72 @@ fn setting(statement: &Statement, file: &mut File) {
     }
 }
 
-/// `IF  cond  Keyword  args  ELSE IF  cond  Keyword  ELSE  Keyword` on one line.
+fn simple_control(
+    line: usize,
+    keyword: &str,
+    mut args: Vec<String>,
+    nested: bool,
+    in_loop: bool,
+) -> Step {
+    let kind = if keyword == "VAR" {
+        let name = if args.is_empty() {
+            String::new()
+        } else {
+            args.remove(0)
+        };
+        let (mut scope, mut separator) = (None, None);
+        let options: &[&str] = if name.starts_with('$') {
+            &["scope", "separator"]
+        } else {
+            &["scope"]
+        };
+        while let Some((key, value)) = take_option(&mut args, options) {
+            if key == "scope" {
+                scope = Some(value)
+            } else {
+                separator = Some(value)
+            }
+        }
+        ControlKind::Var {
+            name,
+            values: args,
+            scope,
+            separator,
+        }
+    } else {
+        if !in_loop || !args.is_empty() {
+            let why = if !nested {
+                "is not allowed in this context."
+            } else if !in_loop {
+                "can only be used inside a loop."
+            } else {
+                "does not accept arguments."
+            };
+            return Step::Invalid {
+                line,
+                message: format!("{keyword} {why}"),
+            };
+        }
+        if keyword == "BREAK" {
+            ControlKind::Break
+        } else {
+            ControlKind::Continue
+        }
+    };
+    Step::Control(Control {
+        line,
+        kind,
+        body: Vec::new(),
+    })
+}
+
+#[cfg(test)]
 fn inline_if(line: usize, cells: &[String]) -> Step {
+    inline_if_with_context(line, cells, false, false)
+}
+
+/// `IF  cond  Keyword  args  ELSE IF  cond  Keyword  ELSE  Keyword` on one line.
+fn inline_if_with_context(line: usize, cells: &[String], in_loop: bool, keyword: bool) -> Step {
     let mut branches: Vec<Branch> = Vec::new();
     let mut kind = BranchKind::If;
     let mut rest = cells.iter().peekable();
@@ -406,17 +498,32 @@ fn inline_if(line: usize, cells: &[String]) -> Step {
                 message: "Inline IF branch cannot be empty.".into(),
             };
         }
+        if assignment().is_match(&call[0]) {
+            return Step::Invalid {
+                line,
+                message: "Inline IF branches cannot contain assignments.".into(),
+            };
+        }
         let name = call.remove(0);
         branches.push(Branch {
             line,
             kind,
+            error: None,
             condition,
-            body: vec![Step::Call(Call {
-                line,
-                assign: Vec::new(),
-                name,
-                args: call,
-            })],
+            body: vec![match name.as_str() {
+                "BREAK" | "CONTINUE" | "VAR" => simple_control(line, &name, call, true, in_loop),
+                "RETURN" if keyword => Step::Return { line, values: call },
+                "RETURN" => Step::Invalid {
+                    line,
+                    message: RETURN_OUTSIDE_KEYWORD.into(),
+                },
+                _ => Step::Call(Call {
+                    line,
+                    assign: Vec::new(),
+                    name,
+                    args: call,
+                }),
+            }],
         });
         match next {
             Some(following) if kind != BranchKind::Else => kind = following,
@@ -429,7 +536,11 @@ fn inline_if(line: usize, cells: &[String]) -> Step {
             None => break,
         }
     }
-    Step::If { line, branches }
+    Step::If {
+        line,
+        branches,
+        assign: vec![],
+    }
 }
 
 /// Builds the body of a test or keyword from its statements, handling blocks.
@@ -444,6 +555,7 @@ struct BodyBuilder {
 enum Frame {
     Root(Vec<Step>),
     For(ForLoop),
+    Control(Control),
     If { line: usize, branches: Vec<Branch> },
 }
 
@@ -452,6 +564,12 @@ impl Frame {
         match self {
             Frame::Root(steps) => steps,
             Frame::For(for_loop) => &mut for_loop.body,
+            Frame::Control(control) => match &mut control.kind {
+                ControlKind::Try(branches) => {
+                    &mut branches.last_mut().expect("initial TRY branch").body
+                }
+                _ => &mut control.body,
+            },
             Frame::If { branches, .. } => {
                 &mut branches
                     .last_mut()
@@ -479,21 +597,45 @@ impl BodyBuilder {
             .push(step);
     }
 
+    fn in_loop(&self) -> bool {
+        self.stack.iter().any(|f| {
+            matches!(
+                f,
+                Frame::For(_)
+                    | Frame::Control(Control {
+                        kind: ControlKind::While { .. },
+                        ..
+                    })
+            )
+        })
+    }
+
     fn statement(&mut self, line: usize, cells: Vec<String>) {
         let Some(first) = cells.first().cloned() else {
             return;
         };
         match first.as_str() {
+            "" => self.push(Step::Invalid {
+                line,
+                message: "Keyword name cannot be empty.".into(),
+            }),
             "FOR" => {
-                let mut rest = cells.into_iter().skip(1).peekable();
+                let mut rest = cells.into_iter().skip(1);
                 let mut variables = Vec::new();
-                while let Some(cell) = rest.peek() {
-                    if cell.starts_with("IN") && !cell.starts_with("${") {
+                // Robot normalizes individual whitespace characters in a separator,
+                // but an arbitrary cell starting with IN is not a loop flavor.
+                let mut flavor = String::new();
+                for cell in rest.by_ref() {
+                    let normalized = cell.replace(char::is_whitespace, " ");
+                    if matches!(
+                        normalized.as_str(),
+                        "IN" | "IN RANGE" | "IN ZIP" | "IN ENUMERATE"
+                    ) {
+                        flavor = normalized;
                         break;
                     }
-                    variables.push(rest.next().unwrap_or_default());
+                    variables.push(cell);
                 }
-                let flavor = rest.next().unwrap_or_default();
                 let values = rest.collect();
                 self.stack.push(Frame::For(ForLoop {
                     line,
@@ -505,12 +647,18 @@ impl BodyBuilder {
             }
             "IF" => {
                 if cells.len() > 2 {
-                    self.push(inline_if(line, &cells[1..]));
+                    self.push(inline_if_with_context(
+                        line,
+                        &cells[1..],
+                        self.in_loop(),
+                        self.keyword,
+                    ));
                     return;
                 }
                 let branch = Branch {
                     line,
                     kind: BranchKind::If,
+                    error: None,
                     condition: cells.get(1).cloned(),
                     body: Vec::new(),
                 };
@@ -519,6 +667,41 @@ impl BodyBuilder {
                     branches: vec![branch],
                 });
             }
+            "EXCEPT" | "ELSE" | "FINALLY"
+                if matches!(
+                    self.stack.last(),
+                    Some(Frame::Control(Control {
+                        kind: ControlKind::Try(_),
+                        ..
+                    }))
+                ) =>
+            {
+                let mut patterns = cells[1..].to_vec();
+                let kind = match first.as_str() {
+                    "EXCEPT" => "EXCEPT",
+                    "ELSE" => "ELSE",
+                    _ => "FINALLY",
+                };
+                let mut assign = None;
+                if kind == "EXCEPT" && patterns.len() >= 2 && patterns[patterns.len() - 2] == "AS" {
+                    assign = patterns.pop();
+                    patterns.pop();
+                }
+                let pattern_type = take_option(&mut patterns, &["type"]).map(|(_, v)| v);
+                if let Some(Frame::Control(Control {
+                    kind: ControlKind::Try(branches),
+                    ..
+                })) = self.stack.last_mut()
+                {
+                    branches.push(TryBranch {
+                        kind,
+                        patterns,
+                        pattern_type,
+                        assign,
+                        body: vec![],
+                    })
+                }
+            }
             "ELSE IF" | "ELSE" => {
                 let kind = if first == "ELSE" {
                     BranchKind::Else
@@ -526,12 +709,35 @@ impl BodyBuilder {
                     BranchKind::ElseIf
                 };
                 match self.stack.last_mut() {
-                    Some(Frame::If { branches, .. }) => branches.push(Branch {
-                        line,
-                        kind,
-                        condition: cells.get(1).cloned(),
-                        body: Vec::new(),
-                    }),
+                    Some(Frame::If { branches, .. }) => {
+                        let args = &cells[1..];
+                        let error = if kind == BranchKind::Else && !args.is_empty()
+                            || args.len() > 1
+                        {
+                            let mut parts: Vec<_> = args.iter().map(|s| format!("'{s}'")).collect();
+                            let last = parts.pop().unwrap_or_default();
+                            let got = if parts.is_empty() {
+                                last
+                            } else {
+                                format!("{} and {last}", parts.join(", "))
+                            };
+                            let rule = if kind == BranchKind::Else {
+                                "ELSE does not accept arguments"
+                            } else {
+                                "ELSE IF cannot have more than one condition"
+                            };
+                            Some(format!("{rule}, got {got}."))
+                        } else {
+                            None
+                        };
+                        branches.push(Branch {
+                            line,
+                            kind,
+                            error,
+                            condition: (!args.is_empty()).then(|| args.join(", ")),
+                            body: Vec::new(),
+                        });
+                    }
                     _ => self.push(Step::Invalid {
                         line,
                         message: format!("{first} without an IF"),
@@ -548,12 +754,14 @@ impl BodyBuilder {
                 }
                 let step = match self.stack.pop() {
                     Some(Frame::For(for_loop)) => Step::For(for_loop),
+                    Some(Frame::Control(control)) => Step::Control(control),
                     Some(Frame::If {
                         line: if_line,
                         branches,
                     }) => Step::If {
                         line: if_line,
                         branches,
+                        assign: vec![],
                     },
                     _ => return,
                 };
@@ -567,12 +775,80 @@ impl BodyBuilder {
                 line,
                 message: RETURN_OUTSIDE_KEYWORD.into(),
             }),
-            "WHILE" | "TRY" | "EXCEPT" | "FINALLY" | "BREAK" | "CONTINUE" | "VAR" | "GROUP" => {
-                self.push(Step::Invalid {
+            "TRY" | "WHILE" | "GROUP" => {
+                let mut args = cells[1..].to_vec();
+                let mut invalid = None;
+                let kind = match first.as_str() {
+                    "TRY" => ControlKind::Try(vec![TryBranch {
+                        kind: "TRY",
+                        patterns: args,
+                        pattern_type: None,
+                        assign: None,
+                        body: vec![],
+                    }]),
+                    "GROUP" => ControlKind::Group(args.first().cloned()),
+                    _ => {
+                        let (mut limit, mut on_limit, mut on_limit_message) = (None, None, None);
+                        while let Some((key, value)) =
+                            take_option(&mut args, &["limit", "on_limit", "on_limit_message"])
+                        {
+                            match key.as_str() {
+                                "limit" => limit = Some(value),
+                                "on_limit" => on_limit = Some(value),
+                                _ => on_limit_message = Some(value),
+                            }
+                        }
+                        if args.len() > 1 {
+                            invalid = Some(format!(
+                                "WHILE accepts only one condition, got {} conditions.",
+                                args.len()
+                            ));
+                        }
+                        if limit.is_none() && on_limit.is_some() {
+                            invalid = Some(
+                                "WHILE option 'on_limit' cannot be used without 'limit'."
+                                    .to_string(),
+                            );
+                        }
+                        if limit.is_none() && on_limit_message.is_some() {
+                            invalid = Some(
+                                "WHILE option 'on_limit_message' cannot be used without 'limit'."
+                                    .to_string(),
+                            );
+                        }
+                        ControlKind::While {
+                            condition: args.first().cloned(),
+                            limit,
+                            on_limit,
+                            on_limit_message,
+                        }
+                    }
+                };
+                self.stack.push(Frame::Control(Control {
                     line,
-                    message: format!("'{first}' is not supported by robot-rust"),
-                });
+                    kind,
+                    body: vec![],
+                }));
+                if cells.len() > 2 && first == "GROUP" {
+                    invalid = Some("GROUP accepts only one argument.".into());
+                }
+                if let Some(message) = invalid {
+                    self.push(Step::Invalid { line, message });
+                }
             }
+            "VAR" | "BREAK" | "CONTINUE" => {
+                self.push(simple_control(
+                    line,
+                    &first,
+                    cells[1..].to_vec(),
+                    self.stack.len() > 1,
+                    self.in_loop(),
+                ));
+            }
+            "EXCEPT" | "FINALLY" => self.push(Step::Invalid {
+                line,
+                message: format!("{first} is not allowed in this context."),
+            }),
             _ if self.templated => self.push(Step::Row { line, args: cells }),
             _ => self.push(call(line, cells)),
         }
@@ -582,11 +858,19 @@ impl BodyBuilder {
         while self.stack.len() > 1 {
             let (line, message) = match self.stack.last() {
                 Some(Frame::For(for_loop)) => (for_loop.line, "FOR loop has no closing END"),
+                Some(Frame::Control(control)) => (
+                    control.line,
+                    match control.kind {
+                        ControlKind::Try(_) => "TRY structure must have closing END.",
+                        ControlKind::While { .. } => "WHILE loop must have closing END.",
+                        _ => "GROUP must have closing END.",
+                    },
+                ),
                 Some(Frame::If { line, .. }) => (*line, "IF has no closing END"),
                 _ => (0, ""),
             };
-            // Close the block so its contents are kept, then record why it is invalid.
-            self.statement(line, vec!["END".into()]);
+            // A malformed loop must never execute before the syntax error.
+            self.stack.pop();
             self.push(Step::Invalid {
                 line,
                 message: message.into(),
@@ -606,12 +890,28 @@ fn call(line: usize, cells: Vec<String>) -> Step {
     while let Some(cell) = rest.peek() {
         if assignment().is_match(cell) {
             let cell = rest.next().unwrap_or_default();
+            if cell.ends_with('=') && rest.peek().is_some_and(|s| assignment().is_match(s)) {
+                return Step::Invalid {
+                    line,
+                    message: "Assign mark '=' can be used only with the last variable.".into(),
+                };
+            }
             assign.push(cell.trim_end_matches('=').trim_end().to_string());
         } else {
             break;
         }
     }
     match rest.next() {
+        Some(name) if name == "IF" && !assign.is_empty() => {
+            let mut step = inline_if_with_context(line, &rest.collect::<Vec<_>>(), false, false);
+            if let Step::If {
+                assign: targets, ..
+            } = &mut step
+            {
+                *targets = assign
+            }
+            step
+        }
         Some(name) => Step::Call(Call {
             line,
             assign,
@@ -657,11 +957,21 @@ fn test_case(
                 "template" => {
                     test.template = Some(values.first().cloned().unwrap_or_else(|| "NONE".into()))
                 }
+                "timeout" if values.len() > 1 => body.push((
+                    statement.line,
+                    Err(format!(
+                        "Setting 'Timeout' accepts only one value, got {}.",
+                        values.len()
+                    )),
+                )),
                 "timeout" => test.timeout = values.first().cloned(),
-                other => body.push((statement.line, vec![format!("[{other}]")], true)),
+                other => body.push((
+                    statement.line,
+                    Err(format!("Non-existing setting '[{other}]'.")),
+                )),
             }
         } else {
-            body.push((statement.line, cells, false));
+            body.push((statement.line, Ok(cells)));
         }
     }
     let template = match test.template.as_deref() {
@@ -669,15 +979,10 @@ fn test_case(
         None => suite_template.filter(|t| !t.eq_ignore_ascii_case("NONE")),
     };
     let mut builder = BodyBuilder::new(template.is_some(), false);
-    for (line, cells, invalid_setting) in body {
-        if invalid_setting {
-            let name = cells.first().cloned().unwrap_or_default();
-            builder.push(Step::Invalid {
-                line,
-                message: format!("Non-existing setting '{name}'."),
-            });
-        } else {
-            builder.statement(line, cells);
+    for (line, step) in body {
+        match step {
+            Ok(cells) => builder.statement(line, cells),
+            Err(message) => builder.push(Step::Invalid { line, message }),
         }
     }
     test.body = builder.finish();
@@ -689,6 +994,7 @@ fn user_keyword(name: String, line: usize, statements: Vec<Statement>) -> UserKe
         name,
         line,
         arguments: Vec::new(),
+        arguments_line: None,
         documentation: None,
         tags: Vec::new(),
         setup: Fixture::Unset,
@@ -704,11 +1010,21 @@ fn user_keyword(name: String, line: usize, statements: Vec<Statement>) -> UserKe
         if first.starts_with('[') && first.ends_with(']') {
             let values: Vec<String> = cells.iter().skip(1).cloned().collect();
             match normalized_setting(first.trim_matches(|c| c == '[' || c == ']')).as_str() {
-                "arguments" => keyword.arguments = values,
+                "arguments" => {
+                    keyword.arguments = values;
+                    keyword.arguments_line = Some(statement.line);
+                }
                 "documentation" => keyword.documentation = Some(statement.text_after_first()),
                 "tags" => keyword.tags = values,
                 "setup" => keyword.setup = fixture(&values, statement.line),
                 "teardown" => keyword.teardown = fixture(&values, statement.line),
+                "timeout" if values.len() > 1 => builder.push(Step::Invalid {
+                    line: statement.line,
+                    message: format!(
+                        "Setting 'Timeout' accepts only one value, got {}.",
+                        values.len()
+                    ),
+                }),
                 "timeout" => keyword.timeout = values.first().cloned(),
                 "return" => keyword.legacy_return = values,
                 other => builder.push(Step::Invalid {

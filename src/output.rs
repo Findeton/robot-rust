@@ -81,6 +81,8 @@ pub struct Message {
 pub enum Item {
     /// A keyword call.
     Keyword(KeywordResult),
+    /// A schema 5 control statement, branch or iteration.
+    Control(ControlResult),
     /// A FOR loop.
     For(ForResult),
     /// An IF structure.
@@ -91,6 +93,40 @@ pub enum Item {
     Message(Message),
     /// An invalid statement.
     Error(ErrorResult),
+}
+
+/// Execution record for nested schema 5 structures. Element and attribute
+/// names are fixed by the runner, never taken from data cells.
+#[derive(Clone, Debug)]
+pub struct ControlResult {
+    pub(crate) element: &'static str,
+    pub(crate) attrs: Vec<(&'static str, String)>,
+    pub(crate) patterns: Vec<String>,
+    pub(crate) values: Vec<String>,
+    pub body: Vec<Item>,
+    pub status: Status,
+    pub message: String,
+    pub timing: Timing,
+}
+
+impl ControlResult {
+    pub(crate) fn new(element: &'static str) -> Self {
+        Self {
+            element,
+            attrs: vec![],
+            patterns: vec![],
+            values: vec![],
+            body: vec![],
+            status: Status::Pass,
+            message: String::new(),
+            timing: Timing::start(),
+        }
+    }
+    pub(crate) fn attr(&mut self, name: &'static str, value: Option<&str>) {
+        if let Some(value) = value {
+            self.attrs.push((name, value.into()));
+        }
+    }
 }
 
 /// A keyword call's result.
@@ -142,6 +178,7 @@ pub struct Iteration {
 /// A FOR loop's result.
 #[derive(Clone, Debug)]
 pub struct ForResult {
+    pub(crate) options: std::collections::BTreeMap<String, String>,
     /// `IN` and friends.
     pub flavor: String,
     /// Loop variables as written.
@@ -418,6 +455,23 @@ impl Xml {
         for item in items {
             match item {
                 Item::Keyword(keyword) => self.keyword(keyword),
+                Item::Control(item) => {
+                    let mut open = format!("<{}", item.element);
+                    for (key, value) in &item.attrs {
+                        let _ = write!(open, " {key}=\"{}\"", escape(value));
+                    }
+                    open.push('>');
+                    self.line(&open);
+                    for pattern in &item.patterns {
+                        self.simple("pattern", pattern);
+                    }
+                    self.body(&item.body);
+                    for value in &item.values {
+                        self.simple("var", value);
+                    }
+                    self.status(item.status, &item.message, &item.timing);
+                    self.line(&format!("</{}>", item.element));
+                }
                 Item::For(for_loop) => self.for_loop(for_loop),
                 Item::If(if_result) => self.if_structure(if_result),
                 Item::Return(ret) => {
@@ -488,7 +542,14 @@ impl Xml {
     }
 
     fn for_loop(&mut self, for_loop: &ForResult) {
-        self.line(&format!("<for flavor=\"{}\">", escape(&for_loop.flavor)));
+        let mut open = format!("<for flavor=\"{}\"", escape(&for_loop.flavor));
+        for key in ["start", "mode", "fill"] {
+            if let Some(v) = for_loop.options.get(key) {
+                let _ = write!(open, " {key}=\"{}\"", escape(v));
+            }
+        }
+        open.push('>');
+        self.line(&open);
         for iteration in &for_loop.iterations {
             self.line("<iter>");
             self.body(&iteration.body);
