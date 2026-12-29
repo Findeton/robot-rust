@@ -65,6 +65,11 @@ def exclusion(path):
 def reason(message):
     # The full original assertion message always accompanies this category
     # in the report. Classification never determines whether a test passed.
+    if "\nActual:\n" in message:
+        # An expected error is often itself a missing keyword or variable.
+        # Diagnose only the actual outcome, preserving both texts in report.json.
+        actual = message.rsplit("\nActual:\n", 1)[1]
+        message = "had wrong message.\n" + actual
     if "unexpected argument" in message or "cannot be used multiple times" in message:
         return "unsupported CLI option"
     if "Errors in test execution:" in message:

@@ -52,6 +52,13 @@ def files(rf, probe, report):
 
 def cases(rf, binary, target, report):
     xml, outputs = acceptance.run(rf, binary, target / "acceptance.xml")
+    scheduled = set((Path(__file__).parent / "suites.txt").read_text().splitlines())
+    executed = {
+        Path(s.get("source")).relative_to(rf / "atest/robot").with_suffix("").as_posix()
+        for s in xml.findall("./suite/suite")
+    }
+    if executed != scheduled:
+        raise RuntimeError(f"Unexpected suite set: {executed ^ scheduled}")
     runs = report["robot"]
     for suite in xml.findall("./suite/suite"):
         name = Path(suite.get("source")).relative_to(rf / "atest/robot").as_posix()
@@ -134,11 +141,21 @@ def cases(rf, binary, target, report):
 
 
 def differential(rf, binary, work, report):
+    # One missing selected test can shift every following XML ID. Keep the
+    # strict comparison below, and diagnose those shifts by source line.
+    by_line = defaultdict(dict)
     for name, key, args, expected, actual in oracle.compare(rf, binary, work):
         fields = sorted(
             k for k in expected.keys() | actual.keys() if expected.get(k) != actual.get(k)
         )
         group = "oracle_suite" if key == "suite" else "oracle_test"
+        if group == "oracle_test":
+            for side, test in (("expected", expected), ("actual", actual)):
+                if test:
+                    identifiers = by_line[f"{name}:{test['line']}"]
+                    if side in identifiers:
+                        raise RuntimeError(f"Duplicate source line in {name}: {test['line']}")
+                    identifiers[side] = f"{name}:{key}"
         if group == "oracle_test" and actual:
             source = name.split("#")[0] + ".robot"
             case = report["testdata"][source]["tests"][actual["line"]]
@@ -151,6 +168,17 @@ def differential(rf, binary, work, report):
             args=args,
             expected=expected,
             actual=actual,
+        )
+
+    for location, identifiers in by_line.items():
+        tests = report["oracle_test"]
+        left = tests[identifiers["expected"]]["expected"] if "expected" in identifiers else {}
+        right = tests[identifiers["actual"]]["actual"] if "actual" in identifiers else {}
+        report["source_alignment"][location] = dict(
+            identifiers=identifiers,
+            differences=sorted(
+                k for k in left.keys() | right.keys() if left.get(k) != right.get(k)
+            ),
         )
 
 

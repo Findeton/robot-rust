@@ -30,15 +30,66 @@ fn body(steps: &[Step]) -> Vec<Value> {
             Step::Row { line, args } => json!([line, "row", args]),
             Step::Return { line, values } => json!([line, "return", values]),
             Step::Invalid { line, message } => json!([line, "invalid", message]),
-            Step::For(f) => json!([
-                f.line,
-                "for",
-                f.variables,
-                f.flavor,
-                f.values,
-                body(&f.body)
-            ]),
-            Step::If { line, branches } => {
+            Step::For(f) => {
+                let (values, options) = f.arguments();
+                json!([
+                    f.line,
+                    "for",
+                    f.variables,
+                    f.flavor,
+                    values,
+                    options,
+                    body(&f.body)
+                ])
+            }
+            Step::Control(c) => {
+                use robot_rust::model::ControlKind::*;
+                let line = c.line;
+                match &c.kind {
+                    Var {
+                        name,
+                        values,
+                        scope,
+                        separator,
+                    } => json!([line, "var", name, values, scope, separator]),
+                    While {
+                        condition,
+                        limit,
+                        on_limit,
+                        on_limit_message,
+                    } => json!([
+                        line,
+                        "while",
+                        condition,
+                        limit,
+                        on_limit,
+                        on_limit_message,
+                        body(&c.body)
+                    ]),
+                    Group(name) => json!([line, "group", name, body(&c.body)]),
+                    Break => json!([line, "break"]),
+                    Continue => json!([line, "continue"]),
+                    Try(branches) => json!([
+                        line,
+                        "try",
+                        branches
+                            .iter()
+                            .map(|b| json!([
+                                b.kind,
+                                b.patterns,
+                                b.pattern_type,
+                                b.assign,
+                                body(&b.body)
+                            ]))
+                            .collect::<Vec<_>>()
+                    ]),
+                }
+            }
+            Step::If {
+                line,
+                assign,
+                branches,
+            } => {
                 let arms: Vec<_> = branches
                     .iter()
                     .map(|b| {
@@ -50,7 +101,7 @@ fn body(steps: &[Step]) -> Vec<Value> {
                         json!([kind, b.condition, body(&b.body)])
                     })
                     .collect();
-                json!([line, "if", arms])
+                json!([line, "if", assign, arms])
             }
         })
         .collect()

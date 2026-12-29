@@ -23,6 +23,7 @@ impl Registry {
         let mut registry = Self::default();
         registry.insert(crate::builtin::builtin());
         registry.insert(crate::builtin::string());
+        registry.insert(crate::builtin::collections());
         for library in native {
             registry.merge(library);
         }

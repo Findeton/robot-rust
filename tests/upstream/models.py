@@ -28,6 +28,36 @@ def step(row):
             return [line, "row", list(row.args)]
         case "Return":
             return [line, "return", list(row.values)]
+        case "Var":
+            return [line, "var", row.name, list(row.value), row.scope, row.separator]
+        case "While":
+            return [
+                line,
+                "while",
+                row.condition,
+                row.limit,
+                row.on_limit,
+                row.on_limit_message,
+                [step(r) for r in row.body],
+            ]
+        case "Group":
+            return [line, "group", row.name, [step(r) for r in row.body]]
+        case "Break" | "Continue":
+            return [line, kind(row).lower()]
+        case "Try":
+            branches = []
+            while row:
+                branches.append(
+                    [
+                        row.type,
+                        list(row.patterns or ()),
+                        row.pattern_type,
+                        row.assign,
+                        [step(r) for r in row.body],
+                    ]
+                )
+                row = row.next
+            return [line, "try", branches]
         case "For":
             return [
                 line,
@@ -35,15 +65,21 @@ def step(row):
                 list(row.assign),
                 row.flavor or "",
                 list(row.values),
+                {
+                    k: getattr(row, k)
+                    for k in ("start", "mode", "fill")
+                    if getattr(row, k) is not None
+                },
                 [step(r) for r in row.body],
             ]
         case "If":
+            assign = [s.rstrip("=").rstrip() for s in row.assign]
             branches = []
             while row:
                 label = "IF" if row.type == "INLINE IF" else row.type
                 branches.append([label, row.condition, [step(r) for r in row.body]])
                 row = row.orelse
-            return [line, "if", branches]
+            return [line, "if", assign, branches]
         case _:
             # Keep control structures without a native equivalent visible.
             return [line, kind(row)]

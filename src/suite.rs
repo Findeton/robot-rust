@@ -195,12 +195,38 @@ fn from_path(path: &Path, errors: &mut BuildErrors) -> Result<Option<SuiteNode>>
                 }
             }
         }
-        if path.join("__init__.robot").exists() {
-            errors.0.push(format!(
-                "{}: __init__.robot files are not supported yet",
-                path.display()
-            ));
-        }
+        let init_path = path.join("__init__.robot");
+        let init = if init_path.is_file() {
+            let file = parse_file(&init_path, FileKind::Suite)?;
+            errors.0.extend(file.errors.iter().cloned());
+            if !file.tests.is_empty() {
+                errors.0.push(format!(
+                    "{}: initialization file cannot contain tests.",
+                    init_path.display()
+                ));
+            }
+            // Directory defaults cascade down until a nearer file (including
+            // an explicit NONE) overrides a fixture.
+            fn inherit(node: &mut SuiteNode, file: &File) {
+                for t in &mut node.tests {
+                    t.tags = inherit_tags(&file.settings.test_tags, &t.tags);
+                    t.setup = t.setup.or(&file.settings.test_setup).clone();
+                    t.teardown = t.teardown.or(&file.settings.test_teardown).clone();
+                    if t.timeout.is_none() {
+                        t.timeout = file.settings.test_timeout.clone();
+                    }
+                }
+                for child in &mut node.children {
+                    inherit(child, file);
+                }
+            }
+            for child in &mut children {
+                inherit(child, &file);
+            }
+            Some(Rc::new(file))
+        } else {
+            None
+        };
         if children.is_empty() {
             return Ok(None);
         }
@@ -209,9 +235,12 @@ fn from_path(path: &Path, errors: &mut BuildErrors) -> Result<Option<SuiteNode>>
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         return Ok(Some(SuiteNode {
-            name: suite_name(&stem),
+            name: init
+                .as_ref()
+                .and_then(|f| f.settings.name.clone())
+                .unwrap_or_else(|| suite_name(&stem)),
             source: Some(path.to_path_buf()),
-            file: None,
+            file: init,
             children,
             tests: Vec::new(),
         }));
@@ -339,7 +368,11 @@ fn filter_node(
     }
     node.children.retain(|child| child.test_count() > 0);
     node.tests.retain(|test| {
-        selected
+        !test
+            .tags
+            .iter()
+            .any(|tag| normalize(tag) == "robot:exclude")
+            && selected
             && (include.is_empty() || include.iter().any(|pattern| pattern.matches(&test.tags)))
             && !exclude.iter().any(|pattern| pattern.matches(&test.tags))
             && (tests.is_empty()

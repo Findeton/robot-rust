@@ -19,8 +19,28 @@ use crate::vars::Variables;
 /// # Errors
 /// When the expression uses syntax the evaluator does not support or a name is unknown.
 pub fn evaluate(expression: &str, variables: &Variables) -> Result<Value, String> {
+    parse_expression(expression, variables, false)
+}
+
+/// Explicit evaluation and flow conditions allow arithmetic. Inline interpolation
+/// keeps the narrower syntax of the public expression API.
+pub(crate) fn calculate(expression: &str, variables: &Variables) -> Result<Value, String> {
+    parse_expression(expression, variables, true)
+}
+
+fn parse_expression(
+    expression: &str,
+    variables: &Variables,
+    arithmetic: bool,
+) -> Result<Value, String> {
     let text = variables.replace_string(expression)?;
     let tokens = tokenize(&text).map_err(|error| fail(expression, &error))?;
+    if !arithmetic && tokens.iter().any(|t| matches!(t, Token::Op("+" | "%"))) {
+        return Err(fail(
+            expression,
+            "unsupported arithmetic in inline expression",
+        ));
+    }
     let mut parser = Parser {
         tokens,
         position: 0,
@@ -131,6 +151,9 @@ fn tokenize(text: &str) -> Result<Vec<Token>, String> {
         let op = match character {
             '(' => "(",
             ')' => ")",
+            '{' => "{",
+            '}' => "}",
+            ':' => ":",
             '[' => "[",
             ']' => "]",
             ',' => ",",
@@ -138,6 +161,8 @@ fn tokenize(text: &str) -> Result<Vec<Token>, String> {
             '<' => "<",
             '>' => ">",
             '-' => "-",
+            '+' => "+",
+            '%' => "%",
             '*' => "*",
             other => return Err(format!("unsupported character {other:?}")),
         };
@@ -153,11 +178,14 @@ enum Node {
     Variable(String),
     Bound(String),
     Tuple(Vec<Node>),
+    List(Vec<Node>),
+    Dict(Vec<(Node, Node)>),
     Not(Box<Node>),
     And(Box<Node>, Box<Node>),
     Or(Box<Node>, Box<Node>),
     Compare(Box<Node>, &'static str, Box<Node>),
     Multiply(Box<Node>, Box<Node>),
+    Arithmetic(Box<Node>, &'static str, Box<Node>),
     Index(Box<Node>, Box<Node>),
     Method(Box<Node>, String, Vec<Node>),
     Call(String, Vec<Node>),
@@ -186,17 +214,7 @@ impl Parser {
     }
 
     fn eat_op(&mut self, op: &str) -> bool {
-        if self.peek()
-            == Some(&Token::Op(match op {
-                "(" => "(",
-                ")" => ")",
-                "[" => "[",
-                "]" => "]",
-                "," => ",",
-                "." => ".",
-                _ => return false,
-            }))
-        {
+        if matches!(self.peek(),Some(Token::Op(found)) if *found==op) {
             self.position += 1;
             true
         } else {
@@ -245,7 +263,7 @@ impl Parser {
     }
 
     fn comparison(&mut self) -> Result<Node, String> {
-        let left = self.product()?;
+        let left = self.sum()?;
         let op = match self.peek() {
             Some(Token::Op(op)) if matches!(*op, "==" | "!=" | "<" | ">" | "<=" | ">=") => {
                 let op = *op;
@@ -267,16 +285,30 @@ impl Parser {
             }
             _ => return Ok(left),
         };
-        let right = self.product()?;
+        let right = self.sum()?;
         Ok(Node::Compare(Box::new(left), op, Box::new(right)))
     }
 
     /// `a * b * ...`, which binds tighter than a comparison.
+    fn sum(&mut self) -> Result<Node, String> {
+        let mut left = self.product()?;
+        while let Some(Token::Op(op @ ("+" | "-"))) = self.peek().cloned() {
+            self.position += 1;
+            left = Node::Arithmetic(Box::new(left), op, Box::new(self.product()?));
+        }
+        Ok(left)
+    }
+
     fn product(&mut self) -> Result<Node, String> {
         let mut left = self.postfix()?;
-        while self.peek() == Some(&Token::Op("*")) {
+        while let Some(Token::Op(op @ ("*" | "%"))) = self.peek().cloned() {
             self.position += 1;
-            left = Node::Multiply(Box::new(left), Box::new(self.postfix()?));
+            let right = Box::new(self.postfix()?);
+            left = if op == "*" {
+                Node::Multiply(Box::new(left), right)
+            } else {
+                Node::Arithmetic(Box::new(left), op, right)
+            };
         }
         Ok(left)
     }
@@ -373,7 +405,21 @@ impl Parser {
                 self.expect_op(")")?;
                 Ok(Node::Tuple(items))
             }
-            Some(Token::Op("[")) => Ok(Node::Tuple(self.arguments("]")?)),
+            Some(Token::Op("{")) => {
+                let mut items = Vec::new();
+                while !self.eat_op("}") {
+                    let key = self.expression()?;
+                    self.expect_op(":")?;
+                    let value = self.expression()?;
+                    items.push((key, value));
+                    if !self.eat_op(",") {
+                        self.expect_op("}")?;
+                        break;
+                    }
+                }
+                Ok(Node::Dict(items))
+            }
+            Some(Token::Op("[")) => Ok(Node::List(self.arguments("]")?)),
             other => Err(format!("unexpected {other:?}")),
         }
     }
@@ -402,12 +448,24 @@ impl Env<'_> {
                 .get(name)
                 .cloned()
                 .ok_or_else(|| format!("name '{name}' is not defined"))?,
-            Node::Tuple(items) => Value::List(
-                items
+            Node::Dict(items) => {
+                let mut dict = Value::Dict(indexmap::IndexMap::new());
+                for (key, value) in items {
+                    dict.insert(self.eval(key)?, self.eval(value)?)?;
+                }
+                dict
+            }
+            Node::Tuple(items) | Node::List(items) => {
+                let values = items
                     .iter()
                     .map(|item| self.eval(item))
-                    .collect::<Result<_, _>>()?,
-            ),
+                    .collect::<Result<_, _>>()?;
+                if matches!(node, Node::Tuple(_)) {
+                    Value::Tuple(values)
+                } else {
+                    Value::List(values)
+                }
+            }
             Node::Not(inner) => Value::Bool(!self.eval(inner)?.truthy()),
             Node::And(left, right) => {
                 let left = self.eval(left)?;
@@ -430,6 +488,28 @@ impl Env<'_> {
                 let right = self.eval(right)?;
                 Value::Bool(compare(&left, op, &right)?)
             }
+            Node::Arithmetic(left, op, right) => match (self.eval(left)?, *op, self.eval(right)?) {
+                (Value::Str(a), "+", Value::Str(b)) => Value::Str(a + &b),
+                (Value::List(mut a), "+", Value::List(b)) => {
+                    a.extend(b);
+                    Value::List(a)
+                }
+                (Value::Int(a), op, Value::Int(b)) => Value::Int(
+                    match op {
+                        "+" => a.checked_add(b),
+                        "-" => a.checked_sub(b),
+                        _ => a.checked_rem(b).and_then(|r| {
+                            if r != 0 && r.signum() != b.signum() {
+                                r.checked_add(b)
+                            } else {
+                                Some(r)
+                            }
+                        }),
+                    }
+                    .ok_or("integer overflow or division by zero")?,
+                ),
+                _ => return Err(format!("unsupported operands for {op}")),
+            },
             Node::Multiply(left, right) => {
                 let left = self.eval(left)?;
                 let right = self.eval(right)?;
@@ -465,7 +545,10 @@ impl Env<'_> {
                     Value::Str(text) => {
                         Value::Int(i64::try_from(text.chars().count()).unwrap_or(i64::MAX))
                     }
-                    Value::List(items) => {
+                    Value::TypedDict(items) => {
+                        Value::Int(i64::try_from(items.len()).unwrap_or(i64::MAX))
+                    }
+                    Value::List(items) | Value::Tuple(items) => {
                         Value::Int(i64::try_from(items.len()).unwrap_or(i64::MAX))
                     }
                     Value::Dict(items) => {
@@ -481,6 +564,19 @@ impl Env<'_> {
                             .map_err(|_| format!("invalid literal for int(): {text:?}"))?,
                     )
                 }
+                ("isinstance", [source, Node::Bound(ty)]) => {
+                    let value = self.eval(source)?;
+                    Value::Bool(match ty.as_str() {
+                        "int" => matches!(value, Value::Int(_) | Value::Bool(_)),
+                        "bool" => matches!(value, Value::Bool(_)),
+                        "str" => matches!(value, Value::Str(_)),
+                        "float" => matches!(value, Value::Float(_)),
+                        "tuple" => matches!(value, Value::Tuple(_)),
+                        "list" => matches!(value, Value::List(_)),
+                        "dict" => matches!(value, Value::Dict(_) | Value::TypedDict(_)),
+                        _ => return Err(format!("the type {ty} is not supported")),
+                    })
+                }
                 ("str", [source]) => Value::Str(self.eval(source)?.to_robot_string()),
                 _ => return Err(format!("the function {name}() is not supported")),
             },
@@ -490,7 +586,7 @@ impl Env<'_> {
                 source,
                 condition,
             } => {
-                let Value::List(items) = self.eval(source)? else {
+                let (Value::List(items) | Value::Tuple(items)) = self.eval(source)? else {
                     return Err("a generator needs a list to iterate".into());
                 };
                 let previous = self.bound.get(name).cloned();
@@ -549,8 +645,10 @@ fn compare(left: &Value, op: &str, right: &Value) -> Result<bool, String> {
         "!=" => Ok(!left.python_eq(right)),
         "in" | "not in" => {
             let found = match right {
-                Value::List(items) => items.iter().any(|item| item.python_eq(left)),
-                Value::Dict(items) => items.contains_key(&left.to_robot_string()),
+                Value::List(items) | Value::Tuple(items) => {
+                    items.iter().any(|item| item.python_eq(left))
+                }
+                Value::Dict(_) | Value::TypedDict(_) => right.lookup(left).is_some(),
                 Value::Str(text) => match left {
                     Value::Str(needle) => text.contains(needle.as_str()),
                     other => {
@@ -593,13 +691,13 @@ fn index_of(target: &Value, index: &Value) -> Result<Value, String> {
             .ok_or_else(|| "index out of range".to_string())
     };
     match target {
-        Value::List(items) => Ok(items[position(items.len())?].clone()),
+        Value::List(items) | Value::Tuple(items) => Ok(items[position(items.len())?].clone()),
         Value::Str(text) => {
             let chars: Vec<char> = text.chars().collect();
             Ok(Value::Str(chars[position(chars.len())?].to_string()))
         }
-        Value::Dict(items) => items
-            .get(&index.to_robot_string())
+        Value::Dict(_) | Value::TypedDict(_) => target
+            .lookup(index)
             .cloned()
             .ok_or_else(|| format!("KeyError: {}", index.repr())),
         other => Err(format!("{} is not subscriptable", other.repr())),

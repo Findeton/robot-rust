@@ -16,6 +16,65 @@ use crate::output::{self, Message, SuiteResult};
 use crate::registry::Registry;
 use crate::suite::{self, BuildErrors, Selection};
 
+#[derive(Default)]
+pub(crate) struct Filters(Vec<(String, crate::select::TagPattern)>);
+
+impl Filters {
+    fn compile(raw: &[String]) -> Result<Self, String> {
+        raw.iter()
+            .map(|s| Ok((s.clone(), crate::select::TagPattern::new(s)?)))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Self)
+    }
+
+    pub(crate) fn reason(&self, tags: &[String], reserved: &str) -> Option<String> {
+        if tags.iter().any(|s| crate::names::normalize(s) == reserved) {
+            return Some(format!("'{reserved}' tag"));
+        }
+        if !self.0.iter().any(|(_, p)| p.matches(tags)) {
+            return None;
+        }
+        let mut labels = self
+            .0
+            .iter()
+            .map(|(v, _)| format!("'{v}'"))
+            .collect::<Vec<_>>();
+        let last = labels.pop()?;
+        let plural = if labels.is_empty() { "" } else { "s" };
+        let patterns = if labels.is_empty() {
+            last
+        } else {
+            format!("{} and {last}", labels.join(", "))
+        };
+        let kind = if self.0.iter().any(|(s, _)| {
+            s.contains(['*', '?', '['])
+                || s.contains("AND")
+                || s.contains("OR")
+                || s.contains("NOT")
+        }) {
+            "tag pattern"
+        } else {
+            "tag"
+        };
+        Some(format!("{patterns} {kind}{plural}"))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Execution {
+    pub(crate) skip: Filters,
+    pub(crate) skip_on_failure: Filters,
+    pub(crate) exit_on_failure: bool,
+    pub(crate) doc: Option<String>,
+}
+
+pub(crate) fn valid_level(level: &str) -> bool {
+    matches!(
+        level,
+        "TRACE" | "DEBUG" | "INFO" | "WARN" | "ERROR" | "NONE"
+    )
+}
+
 /// Common runner options. Flatten these into the host's clap parser.
 #[derive(clap::Args, Debug)]
 pub struct Options {
@@ -37,6 +96,32 @@ pub struct Options {
     /// The top suite's name.
     #[arg(short = 'N', long)]
     name: Option<String>,
+    /// Override the top suite documentation.
+    #[arg(short = 'D', long)]
+    doc: Option<String>,
+    /// Add tags to selected tests or remove tags matching -pattern.
+    #[arg(short = 'G', long = "settag", alias = "set-tag")]
+    set_tag: Vec<String>,
+    /// Keep tests matching these tags in output as skipped.
+    #[arg(long)]
+    skip: Vec<String>,
+    /// Mark failures matching these tags as skipped.
+    #[arg(long="skiponfailure",aliases=["skip-on-failure","SkipOnFailure"])]
+    skip_on_failure: Vec<String>,
+    /// Stop executing tests after the first failure.
+    #[arg(short = 'X', long = "exitonfailure", alias = "exit-on-failure")]
+    exit_on_failure: bool,
+    /// Minimum message level recorded in output.xml.
+    #[arg(
+        short = 'L',
+        long = "loglevel",
+        alias = "log-level",
+        default_value = "INFO"
+    )]
+    log_level: String,
+    /// Width of the console summary.
+    #[arg(short = 'W', long = "consolewidth", default_value_t = 78)]
+    console_width: usize,
     /// Run only tests whose tags match this pattern (AND, OR, NOT, * and ?).
     #[arg(short = 'i', long)]
     include: Vec<String>,
@@ -44,7 +129,7 @@ pub struct Options {
     #[arg(short = 'e', long)]
     exclude: Vec<String>,
     /// Run only tests whose name or long name matches this pattern.
-    #[arg(short = 't', long)]
+    #[arg(short = 't', long, alias = "task")]
     test: Vec<String>,
     /// Run only suites whose name or long name matches this pattern.
     #[arg(short = 's', long)]
@@ -147,6 +232,76 @@ pub fn run(
             return Ok(252);
         }
     };
+    let output_dir = if cli.output_dir.is_absolute() {
+        cli.output_dir.clone()
+    } else {
+        std::env::current_dir()?.join(&cli.output_dir)
+    };
+    let output_file =
+        (!cli.output.eq_ignore_ascii_case("NONE")).then(|| output_dir.join(&cli.output));
+    let options = RunOptions {
+        dry_run: cli.dry_run,
+        variables: cli.variable.iter().map(|v| pair(v)).collect(),
+        metadata: cli.metadata.iter().map(|m| pair(m)).collect(),
+        output_dir: output_dir.clone(),
+        output_file: output_file.clone(),
+        require_ported: cli.require_ported,
+        verbose_console: cli.console == "verbose",
+    };
+    // The first SIGINT or SIGTERM stops gracefully. A second signal exits at once.
+    for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        let flag = crate::exec::stop_requested().clone();
+        signal_hook::flag::register_conditional_shutdown(signal, 253, flag.clone())?;
+        signal_hook::flag::register(signal, flag)?;
+    }
+    let generated = Local::now();
+    let metadata = options.metadata.clone();
+    let mut runner = Runner::new(registry, options);
+    let level = cli
+        .log_level
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if !valid_level(&level) || cli.console_width > 10000 {
+        writeln!(
+            std::io::stderr(),
+            "[ ERROR ] Invalid log level or console width."
+        )?;
+        return Ok(252);
+    }
+    let (skip, skip_on_failure) = match Filters::compile(&cli.skip)
+        .and_then(|s| Ok((s, Filters::compile(&cli.skip_on_failure)?)))
+    {
+        Ok(settings) => settings,
+        Err(error) => {
+            writeln!(std::io::stderr(), "[ ERROR ] {error}")?;
+            return Ok(252);
+        }
+    };
+    runner.settings = Execution {
+        skip,
+        skip_on_failure,
+        exit_on_failure: cli.exit_on_failure,
+        doc: cli.doc.clone(),
+    };
+    runner.log_level = level;
+    runner.configure_variables(
+        &cli.include,
+        &cli.exclude,
+        &cli.skip,
+        &cli.skip_on_failure,
+        cli.console_width,
+    );
+    runner.prepare_selection(&mut root);
+    fn add_tags(node: &mut crate::suite::SuiteNode, tags: &[String]) {
+        for t in &mut node.tests {
+            t.tags = crate::suite::inherit_tags(&t.tags, tags);
+        }
+        for c in &mut node.children {
+            add_tags(c, tags);
+        }
+    }
     let selection = Selection {
         include: cli.include.clone(),
         exclude: cli.exclude.clone(),
@@ -156,6 +311,9 @@ pub fn run(
     if let Err(error) = suite::try_filter(&mut root, &selection) {
         writeln!(std::io::stderr(), "[ ERROR ] {error:#}")?;
         return Ok(252);
+    }
+    if !cli.set_tag.is_empty() {
+        add_tags(&mut root, &cli.set_tag)
     }
     if root.test_count() == 0 && !cli.run_empty_suite {
         let mut criteria = Vec::new();
@@ -180,31 +338,6 @@ pub fn run(
         )?;
         return Ok(252);
     }
-    let output_dir = if cli.output_dir.is_absolute() {
-        cli.output_dir.clone()
-    } else {
-        std::env::current_dir()?.join(&cli.output_dir)
-    };
-    let output_file =
-        (!cli.output.eq_ignore_ascii_case("NONE")).then(|| output_dir.join(&cli.output));
-    let options = RunOptions {
-        dry_run: cli.dry_run,
-        variables: cli.variable.iter().map(|v| pair(v)).collect(),
-        metadata: cli.metadata.iter().map(|m| pair(m)).collect(),
-        output_dir: output_dir.clone(),
-        output_file: output_file.clone(),
-        require_ported: cli.require_ported,
-        verbose_console: cli.console == "verbose",
-    };
-    // A first SIGINT or SIGTERM stops gracefully, as in Robot; a second one exits at once.
-    for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
-        let flag = crate::exec::stop_requested().clone();
-        signal_hook::flag::register_conditional_shutdown(signal, 253, flag.clone())?;
-        signal_hook::flag::register(signal, flag)?;
-    }
-    let generated = Local::now();
-    let metadata = options.metadata.clone();
-    let mut runner = Runner::new(registry, options);
     hooks.before_run(&mut runner, &root.name, &metadata)?;
     let result = runner.run(&mut root);
     hooks.after_run();
@@ -229,7 +362,7 @@ pub fn run(
     // Counts and the exit status are those of the result as Robot reads it back.
     let counts = result.with_suite_teardown_failures().counts();
     let total = counts.pass + counts.fail + counts.skip;
-    writeln!(stdout, "{}", "=".repeat(78))?;
+    writeln!(stdout, "{}", "=".repeat(cli.console_width))?;
     writeln!(
         stdout,
         "{} | {} |\n{total} tests, {} passed, {} failed, {} skipped",

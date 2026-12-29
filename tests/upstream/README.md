@@ -32,27 +32,30 @@ execution can all refer to the same file.
 
 | Check | Matched | Mismatched | Excluded |
 | --- | ---: | ---: | ---: |
-| Upstream acceptance cases with original suite setup | 415 | 1,704 | 4 |
-| Acceptance cases with adapted setup | 38 | 214 | 0 |
-| Other acceptance cases | 0 | 0 | 4,760 |
+| Upstream acceptance cases with original suite setup | 1,222 | 1,611 | 4 |
+| Acceptance cases with adapted setup | 104 | 148 | 0 |
+| Other acceptance cases | 0 | 0 | 4,046 |
 | Original Python unit methods with Rust bindings | 76 | 0 | 2,238 |
-| Shared parser models, by file | 1,085 | 237 | 18 |
-| Paired test results, by command and XML ID | 113 | 303 | — |
-| Paired suite results, by command | 21 | 33 | — |
+| Shared parser models, by file | 1,157 | 165 | 18 |
+| Paired test results, by command and XML ID | 259 | 229 | — |
+| Paired suite results, by command | 40 | 24 | — |
 
-* **Acceptance**. [suites.txt](suites.txt) selects 168 of the 600
+* **Acceptance**. [suites.txt](suites.txt) selects 206 of the 600
   `atest/robot` files. Python runs their original assertions against the Rust
   executable. [acceptance.py](acceptance.py) substitutes `Interpreter.runner`
   directly because `atest/run.py -I` still appends Python's `robot/run.py`.
-  It drops Python-specific runner defaults. For 13 suites it also removes
-  unsupported launch options or expands an input glob. The four individual
+  It drops Python-specific runner defaults. The same 13 adapted launches
+  as in the initial baseline still omit options or expand an input glob.
+  The paired commands exercise flags such as `--doc`, `--skip`, `--settag`
+  and `--loglevel` directly. The harness checks that every scheduled suite
+  ran against the Rust executable. The four individual
   exclusions require JSON output or docutils. A failed suite teardown
   invalidates otherwise passing bodies. Original status and message checks
   use upstream's `TestCheckerLibrary`, including GLOB, STARTS and REGEXP.
 * **Fixtures**. The 714 `atest/testdata/*.robot` files, including subdirectories,
-  supply 6,357 input cases. The listener saw 2,506 unique source lines in
-  default Rust XML from 235 files. Paired commands exercised another 32.
-  Another 3,443 share a path with an excluded harness suite and 376 were
+  supply 6,357 input cases. The listener saw 3,209 unique source lines in
+  default Rust XML from 272 files. Paired commands exercised another 28.
+  Another 2,774 share a path with an excluded harness suite and 346 were
   unobserved, including cases filtered by selection or using other outputs.
   Observed statuses are raw XML data. A FAIL can be the intended outcome.
 * **Unit tests**. [units.py](units.py) inventories class methods beginning
@@ -66,20 +69,48 @@ execution can all refer to the same file.
   assignments, nested control flow, names, source lines, variables, imports,
   settings and fixtures. It excludes one non-UTF-8 file and 17 empty
   projections. Comments, token trivia and diagnostic parity are out of scope.
-* **Paired execution**. [oracle.py](oracle.py) runs 54 commands on 44 reviewed
+* **Paired execution**. [oracle.py](oracle.py) runs 64 commands on 48 reviewed
   inputs with both engines. It validates schema 5 against the upstream XSD
   and uses Robot's `ExecutionResult` to propagate teardown failures. It
   compares ordered selections, test names, messages, status, keyword trees,
   assignments, arguments, logs, setup, teardown, metadata, statistics,
   diagnostics and exit code. It omits timing attributes and standard keyword
-  help text. Exact test matches include 71 PASS, 41 FAIL and 1 SKIP. For the
+  help text. Exact test matches include 175 PASS, 80 FAIL and 4 SKIP. For the
   String comparison both engines get a separate copy with two missing
   assertion helpers implemented in [length.resource](length.resource).
   The acceptance run always uses the upstream fixture unchanged.
 
 Every run also checks a known PASS, FAIL and SKIP in a real Rust XML file.
 It verifies that upstream rejects a corrupted failure message and a missing
-skipped test. These controls are excluded from the counts.
+skipped test. It checks the nested child, parent keyword and test status for
+two invalid dry-run calls. It also checks reserved skip and exclusion tags,
+the names of selected tests and an empty selection before `--settag`. These
+controls are excluded from the counts.
+
+## Change from the initial baseline
+
+| Initial acceptance result | Now matched | Now mismatched | Still excluded |
+| --- | ---: | ---: | ---: |
+| 453 matched | 453 | 0 | 0 |
+| 1,918 mismatched | 528 | 1,390 | 0 |
+| 4,764 excluded | 345 | 369 | 4,050 |
+
+The comparison uses path and source line at the pinned revision. The
+original 168 suites and all their assertions are still scheduled. All
+previous matches in each group were retained. Four old mismatched XML
+IDs were extra Rust results for `robot:exclude` tests. They disappeared
+when selection was fixed. Both engines now select the same tests in the
+same order across all 64 paired commands. Of the 488 paired tests, 51
+expected passes still fail in Rust. A further 178 agree on status but
+differ in messages or traces.
+
+The acceptance assertions are a broader check. Three explicitly expected
+failures still produce a passing Rust test and remain **mismatches**.
+`keywords/keyword_namespaces.robot:73` needs competing Python libraries.
+`variables/extended_assign.robot:29` and
+`standard_libraries/builtin/variable_should_exist.robot:59` rely on Python
+object attributes. The summary in the snapshot groups remaining differences
+by symptom. A single setup or missing keyword can affect many cases.
 
 ## Investigate a difference
 
@@ -87,6 +118,9 @@ skipped test. These controls are excluded from the counts.
   exclusions, assertion messages, documented status patterns, parser field
   differences and paired traces. IDs use the pinned path and source line,
   unit class and method, or fixture, command index and XML test ID.
+  The `source_alignment` section also compares the paired tests by command
+  and source line to diagnose shifted IDs. It cannot override a strict
+  mismatch or replace a missing result.
 * `target/upstream/acceptance.xml` is the outer harness log. Inspect it
   for subprocess commands and assertion details. Both detailed reports
   can contain machine paths.

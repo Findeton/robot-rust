@@ -7,6 +7,7 @@
 pub mod browser;
 pub mod builtin;
 pub mod cli;
+mod convert;
 pub mod exec;
 pub mod expr;
 pub mod library;

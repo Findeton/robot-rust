@@ -29,13 +29,110 @@ pub enum Value {
     Str(String),
     /// A list, from `@{name}` or returned by a keyword.
     List(Vec<Value>),
+    /// An immutable sequence from an expression.
+    Tuple(Vec<Value>),
     /// A dictionary, from `&{name}` or returned by a keyword. Order is kept.
     Dict(IndexMap<String, Value>),
+    /// An ordered dictionary with non-string keys. Preserve their types
+    /// instead of collapsing e.g. the integer 1 and the string "1".
+    TypedDict(Vec<(Value, Value)>),
     /// A library object the runner passes through unchanged.
     Opaque(Rc<dyn Any>),
 }
 
 impl Value {
+    pub(crate) fn lookup(&self, key: &Value) -> Option<&Value> {
+        match self {
+            Self::Dict(d) => d.get(key.as_str()?),
+            Self::TypedDict(d) => d.iter().find(|(k, _)| k.python_eq(key)).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn into_entries(self) -> Option<Vec<(Value, Value)>> {
+        match self {
+            Self::Dict(d) => Some(d.into_iter().map(|(k, v)| (Self::Str(k), v)).collect()),
+            Self::TypedDict(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn into_sequence(self) -> Result<Vec<Self>, Self> {
+        match self {
+            Self::List(items) | Self::Tuple(items) => Ok(items),
+            Self::Dict(d) => Ok(d.into_keys().map(Self::Str).collect()),
+            Self::TypedDict(d) => Ok(d.into_iter().map(|(key, _)| key).collect()),
+            other => Err(other),
+        }
+    }
+
+    pub(crate) fn check_key(&self) -> Result<(), String> {
+        match self {
+            Self::List(_) => Err("TypeError: unhashable type: 'list'".into()),
+            Self::Dict(_) | Self::TypedDict(_) => Err("TypeError: unhashable type: 'dict'".into()),
+            Self::Tuple(items) => items.iter().try_for_each(Self::check_key),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, key: Value, value: Value) -> Result<(), String> {
+        key.check_key()?;
+        if let Self::Dict(d) = self {
+            if let Self::Str(s) = key {
+                d.insert(s, value);
+                return Ok(());
+            }
+            *self = Self::TypedDict(
+                std::mem::take(d)
+                    .into_iter()
+                    .map(|(k, v)| (Self::Str(k), v))
+                    .collect(),
+            );
+        }
+        let Self::TypedDict(entries) = self else {
+            return Err("Expected a dictionary.".into());
+        };
+        if let Some((_, old)) = entries.iter_mut().find(|(k, _)| k.python_eq(&key)) {
+            *old = value;
+        } else {
+            entries.push((key, value));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn assignment_text(&self) -> String {
+        let text = match self {
+            Self::List(v) => format!(
+                "[ {} ]",
+                v.iter()
+                    .map(Value::to_robot_string)
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            ),
+            Self::Dict(v) => format!(
+                "{{ {} }}",
+                v.iter()
+                    .map(|(k, v)| format!("{k}={}", v.to_robot_string()))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            ),
+            Self::TypedDict(entries) => format!(
+                "{{ {} }}",
+                entries
+                    .iter()
+                    .map(|(k, v)| format!("{}={}", k.to_robot_string(), v.to_robot_string()))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            ),
+            _ => self.to_robot_string(),
+        };
+        if text.chars().count() > 200 {
+            format!("{}...", text.chars().take(197).collect::<String>())
+        } else {
+            text
+        }
+    }
+
     /// A string value.
     pub fn str(text: impl Into<String>) -> Self {
         Value::Str(text.into())
@@ -61,6 +158,21 @@ impl Value {
                     .collect();
                 format!("{{{}}}", items.join(", "))
             }
+            Value::Tuple(items) => {
+                let parts = items.iter().map(Value::repr).collect::<Vec<_>>();
+                format!(
+                    "({}{})",
+                    parts.join(", "),
+                    if parts.len() == 1 { "," } else { "" }
+                )
+            }
+            Value::TypedDict(items) => {
+                let parts = items
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", k.repr(), v.repr()))
+                    .collect::<Vec<_>>();
+                format!("{{{}}}", parts.join(", "))
+            }
             Value::Opaque(_) => "<object>".into(),
         }
     }
@@ -81,7 +193,8 @@ impl Value {
             Value::Int(number) => *number != 0,
             Value::Float(number) => *number != 0.0,
             Value::Str(text) => !text.is_empty(),
-            Value::List(items) => !items.is_empty(),
+            Value::List(items) | Value::Tuple(items) => !items.is_empty(),
+            Value::TypedDict(items) => !items.is_empty(),
             Value::Dict(items) => !items.is_empty(),
             Value::Opaque(_) => true,
         }
@@ -110,13 +223,18 @@ impl Value {
                 i64::from(*a) == *b
             }
             (Value::Str(a), Value::Str(b)) => a == b,
-            (Value::List(a), Value::List(b)) => {
+            (Value::List(a), Value::List(b)) | (Value::Tuple(a), Value::Tuple(b)) => {
                 a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.python_eq(y))
             }
             (Value::Dict(a), Value::Dict(b)) => {
                 a.len() == b.len()
                     && a.iter()
                         .all(|(key, x)| b.get(key).is_some_and(|y| x.python_eq(y)))
+            }
+            (Value::TypedDict(a), Value::TypedDict(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .all(|(key, x)| other.lookup(key).is_some_and(|y| x.python_eq(y)))
             }
             (Value::Opaque(a), Value::Opaque(b)) => Rc::ptr_eq(a, b),
             _ => false,
