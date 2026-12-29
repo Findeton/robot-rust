@@ -105,3 +105,67 @@ fn the_binary_runs_resources_and_reports_a_real_failure() {
     let selected = robot_rust(dir.path(), &["--test", "Good", "demo.robot"]);
     assert_eq!(selected.status.code(), Some(0), "{}", stderr(&selected));
 }
+
+#[test]
+fn negative_variable_name_and_invalid_loop_header_in_schema_five() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("loops.robot"),
+        r"*** Test Cases ***
+Good
+    Should Be Equal    ${-1}    negative
+    FOR    ${i}    IN RANGE    1
+        Log    ${i}
+    END
+Bad
+    FOR    ${i}    IN INVALID    a
+        Fail    Unexpected execution
+    END
+",
+    )
+    .unwrap();
+    for extra in [vec![], vec!["--dryrun"]] {
+        let result = Command::new(env!("CARGO_BIN_EXE_robot-rust"))
+            .current_dir(dir.path())
+            .args(extra)
+            .args(["-v", "-1:negative", "loops.robot"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{}", stderr(&result));
+        let xml = std::fs::read_to_string(dir.path().join("output.xml")).unwrap();
+        assert!(xml.contains(r#"<for flavor="IN RANGE">"#));
+        assert!(xml.contains(r#"<for flavor="IN">"#));
+        assert!(xml.contains("<var>IN INVALID</var>"));
+        assert!(xml.contains("other valid separator."));
+    }
+}
+
+#[test]
+fn split_string_warns_on_empty_separator_and_reports_bad_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("split.robot"),
+        r"*** Settings ***
+Library    String
+*** Test Cases ***
+Empty separator
+    ${a}    ${b} =    Split String    one\ntwo    ${EMPTY}
+    Should Be Equal    ${a}    one
+    Should Be Equal    ${b}    two
+Bad limit
+    Split String    x    _    invalid
+",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_robot-rust"))
+        .current_dir(dir.path())
+        .arg("split.robot")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(stderr(&result)
+        .contains("Using an empty string as a value with argument 'separator' is deprecated."));
+    assert!(std::fs::read_to_string(dir.path().join("output.xml")).unwrap().contains(
+        "ValueError: Argument 'max_split' got value 'invalid' that cannot be converted to integer."
+    ));
+}

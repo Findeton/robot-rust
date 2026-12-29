@@ -50,7 +50,7 @@ pub struct Options {
     #[arg(short = 's', long)]
     suite: Vec<String>,
     /// Set a global variable: NAME:value.
-    #[arg(short = 'v', long)]
+    #[arg(short = 'v', long, allow_hyphen_values = true)]
     variable: Vec<String>,
     /// Set top suite metadata: NAME:value.
     #[arg(short = 'M', long)]

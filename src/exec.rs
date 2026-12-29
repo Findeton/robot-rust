@@ -1779,7 +1779,13 @@ impl Runner {
     ) -> Result<(), Stop> {
         let mut timing = Timing::start();
         let mut result = ForResult {
-            flavor: for_loop.flavor.clone(),
+            // As in Robot's ForBuilder, report malformed headers as failed
+            // IN loops. Schema 5 does not allow an empty or arbitrary flavor.
+            flavor: if for_loop.flavor.is_empty() {
+                "IN".into()
+            } else {
+                for_loop.flavor.clone()
+            },
             variables: for_loop.variables.clone(),
             values: for_loop.values.clone(),
             iterations: Vec::new(),
@@ -1787,7 +1793,11 @@ impl Runner {
             message: String::new(),
             timing: Timing::start(),
         };
-        let rounds: Result<Vec<Vec<(String, Value)>>, Failure> = if self.options.dry_run {
+        let rounds = if for_loop.flavor.is_empty() {
+            Err(Failure::syntax(
+                "FOR loop has no 'IN' or other valid separator.",
+            ))
+        } else if self.options.dry_run {
             Ok(vec![for_loop
                 .variables
                 .iter()
@@ -1888,11 +1898,6 @@ impl Runner {
         if variables.is_empty() {
             return Err(Failure::syntax("FOR loop has no loop variables."));
         }
-        let flavor = for_loop
-            .flavor
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
         let args = self
             .vars
             .replace_args(&for_loop.values)
@@ -1905,7 +1910,7 @@ impl Runner {
                 Arg::Named(key, value) => items.push((key, value)),
             }
         }
-        match flavor.as_str() {
+        match for_loop.flavor.as_str() {
             "IN" => {
                 if !items.is_empty() {
                     if variables.len() != 2 || !values.is_empty() {

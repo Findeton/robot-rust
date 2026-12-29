@@ -293,14 +293,20 @@ pub fn builtin() -> LibraryDef {
     }
 }
 
-fn split_string(_ctx: &mut Ctx<'_>, args: &Args) -> KwResult {
+fn split_string(ctx: &mut Ctx<'_>, args: &Args) -> KwResult {
     let text = args.string("string")?;
-    let max_split: i64 = args
-        .string("max_split")?
-        .trim()
-        .parse()
-        .map_err(|_| Failure::fail("max_split must be an integer"))?;
-    let parts: Vec<Value> = match args.optional("separator") {
+    let raw = args.string("max_split")?;
+    let max_split: i64 = raw.trim().parse().map_err(|_| {
+        Failure::fail(format!(
+            "ValueError: Argument 'max_split' got value '{raw}' that cannot be converted to integer."
+        ))
+    })?;
+    let mut separator = args.optional("separator");
+    if separator.as_deref() == Some("") {
+        ctx.warn("Using an empty string as a value with argument 'separator' is deprecated. Use 'None' instead.");
+        separator = None;
+    }
+    let parts: Vec<Value> = match separator {
         None => {
             let mut parts: Vec<String> = Vec::new();
             let mut rest = text.trim_start();
@@ -315,7 +321,6 @@ fn split_string(_ctx: &mut Ctx<'_>, args: &Args) -> KwResult {
             }
             parts.into_iter().map(Value::Str).collect()
         }
-        Some(separator) if separator.is_empty() => return Err(Failure::fail("empty separator")),
         Some(separator) => match usize::try_from(max_split) {
             Ok(limit) => text
                 .splitn(limit + 1, separator.as_str())

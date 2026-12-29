@@ -90,8 +90,10 @@ pub fn normalize_tags(tags: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<String> = tags
         .into_iter()
-        .filter(|tag| !tag.is_empty() && !tag.eq_ignore_ascii_case("NONE"))
-        .filter(|tag| seen.insert(normalize(tag)))
+        .filter(|tag| {
+            let key = normalize(tag);
+            !key.is_empty() && key != "none" && seen.insert(key)
+        })
         .collect();
     out.sort_by_key(|tag| normalize(tag));
     out
@@ -350,6 +352,14 @@ fn filter_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_and_none_tags_are_dropped_after_normalization() {
+        assert_eq!(
+            normalize_tags(["", " _ ", "N O N E", "ok"].map(String::from)),
+            ["ok"]
+        );
+    }
 
     #[test]
     fn own_minus_tags_remove_inherited_ones() {

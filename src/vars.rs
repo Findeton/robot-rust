@@ -155,7 +155,7 @@ pub fn unescape(text: &str) -> String {
                     _ => 8,
                 };
                 let digits: String = chars.clone().take(width).collect();
-                match (digits.len() == width)
+                match (digits.len() == width && digits.bytes().all(|b| b.is_ascii_hexdigit()))
                     .then(|| {
                         u32::from_str_radix(&digits, 16)
                             .ok()
@@ -223,6 +223,10 @@ fn literal(name: &str) -> Option<Value> {
 impl Variables {
     /// Looks up a bare variable name in all visible scopes.
     pub fn get(&self, name: &str) -> Option<Value> {
+        self.scoped(name).or_else(|| literal(name))
+    }
+
+    fn scoped(&self, name: &str) -> Option<Value> {
         if let Some(value) = self.locals.last().and_then(|scope| scope.get(name)) {
             return Some(value.clone());
         }
@@ -232,10 +236,7 @@ impl Variables {
         if let Some(value) = self.suites.last().and_then(|scope| scope.get(name)) {
             return Some(value.clone());
         }
-        if let Some(value) = self.global.get(name) {
-            return Some(value.clone());
-        }
-        literal(name)
+        self.global.get(name).cloned()
     }
 
     /// Sets a variable in the innermost local scope.
@@ -293,21 +294,15 @@ impl Variables {
             Kind::Dict => format!("&{{{name}}}"),
             Kind::Env => unreachable!("handled above"),
         };
-        let mut value = match self.get(&name) {
-            Some(value) => value,
-            None => {
-                // `@{EMPTY}` and `&{EMPTY}` are empty containers.
-                if normalize(&name) == "empty" {
-                    match found.kind {
-                        Kind::List => Value::List(Vec::new()),
-                        Kind::Dict => Value::Dict(IndexMap::new()),
-                        _ => Value::Str(String::new()),
-                    }
-                } else {
-                    return Err(format!("Variable '{decorated}' not found."));
-                }
-            }
-        };
+        // An explicit variable overrides the built-in EMPTY in all forms.
+        let mut value = self
+            .scoped(&name)
+            .or_else(|| match found.kind {
+                Kind::List if normalize(&name) == "empty" => Some(Value::List(Vec::new())),
+                Kind::Dict if normalize(&name) == "empty" => Some(Value::Dict(IndexMap::new())),
+                _ => literal(&name),
+            })
+            .ok_or_else(|| format!("Variable '{decorated}' not found."))?;
         for item in &found.items {
             let key = self.replace_scalar(item)?;
             value = item_of(&value, &key, &decorated)?;
@@ -476,6 +471,22 @@ fn item_of(value: &Value, key: &Value, decorated: &str) -> Result<Value, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signs_are_not_hex_escape_digits() {
+        assert_eq!(unescape(r"\x+1 \u+123 \U+1234567"), "x+1 u+123 U+1234567");
+    }
+
+    #[test]
+    fn empty_uses_the_requested_container_unless_overridden() {
+        let mut vars = Variables::default();
+        assert!(vars
+            .replace_args(&["@{EMPTY}".into(), "&{empty}".into()])
+            .unwrap()
+            .is_empty());
+        vars.global.set("empty", Value::str("override"));
+        assert!(vars.replace_args(&["@{empty}".into()]).is_err());
+    }
 
     fn variables() -> Variables {
         let mut variables = Variables::default();

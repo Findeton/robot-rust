@@ -485,15 +485,22 @@ impl BodyBuilder {
         };
         match first.as_str() {
             "FOR" => {
-                let mut rest = cells.into_iter().skip(1).peekable();
+                let mut rest = cells.into_iter().skip(1);
                 let mut variables = Vec::new();
-                while let Some(cell) = rest.peek() {
-                    if cell.starts_with("IN") && !cell.starts_with("${") {
+                // Robot normalizes individual whitespace characters in a separator,
+                // but an arbitrary cell starting with IN is not a loop flavor.
+                let mut flavor = String::new();
+                for cell in rest.by_ref() {
+                    let normalized = cell.replace(char::is_whitespace, " ");
+                    if matches!(
+                        normalized.as_str(),
+                        "IN" | "IN RANGE" | "IN ZIP" | "IN ENUMERATE"
+                    ) {
+                        flavor = normalized;
                         break;
                     }
-                    variables.push(rest.next().unwrap_or_default());
+                    variables.push(cell);
                 }
-                let flavor = rest.next().unwrap_or_default();
                 let values = rest.collect();
                 self.stack.push(Frame::For(ForLoop {
                     line,
