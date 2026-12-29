@@ -21,6 +21,13 @@ Use `--help` for selections, variables and output options. The normal exit
 code is the number of failed tests, capped at 250. Invalid selections and
 strict dry-run data errors return 252. Use trusted suites and native libraries.
 
+## Check upstream compatibility
+
+The [Robot Framework 7.4.2 suite](tests/upstream/README.md) runs upstream
+acceptance assertions against this CLI and checks parser models, selected
+unit methods and schema 5 XML. Its [baseline](tests/upstream/baseline.json)
+records known differences by case. Python is only needed for these checks.
+
 ## Embed the runner
 
 Build a Rust binary with your own `library::LibraryDef` entries. Pass them to

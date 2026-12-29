@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 robot-rust contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Pure-Python wheels required by atest/resources/TestCheckerLibrary.py.
+xmlschema==4.2.0 --hash=sha256:82d24a50eea5e7f2d603312813848cd66fddf8fa2b6730839c6aa3d66312e3b6
+elementpath==5.0.4 --hash=sha256:75d6f31c614d57e50eb749fc50806e3102880cd1f6552da3f2265f8eb8d3bbc6
